@@ -55,6 +55,7 @@ def prepare_era5_profile(plev_ds: xr.Dataset, sp: float, t2m: float):
 
     plev = plev_ds["level"].to_numpy().astype(np.float64)
     t = plev_ds["t"].to_numpy()
+    q = np.abs(plev_ds["q"].to_numpy())
     p0 = sp / 100
 
     # pick where era5_pressure_level < sp
@@ -97,7 +98,7 @@ def prepare_era5_profile(plev_ds: xr.Dataset, sp: float, t2m: float):
 
     # wkl fill values
     wkl = np.zeros((7, n_lev))
-    wkl[0] = vmr(plev_ds["q"].to_numpy()[mask])
+    wkl[0] = vmr(q[mask])
     wkl[1] = 330e-6  # co2 vmr
     wkl[2] = plev_ds["o3"].to_numpy()[mask] * 28.9647 / 47.9982
     wkl[3] = 3.16e-07  # n20 vmr
