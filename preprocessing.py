@@ -1,127 +1,56 @@
-from datetime import datetime, timedelta
+# python preprocessing.py --data_dir data/rrtmg --output_dir data/preprocessed`
+
 from pathlib import Path
 
-import numpy as np
-from netCDF4 import Dataset, date2num
+import xarray as xr
 from tap import Tap
 
 
 class Parser(Tap):
-    data_dir: Path
-    output_dir: Path
+    data_dir: Path = Path('data/rrtmg')
+    output_dir: Path = Path('data/preprocessed')
 
 
-def input_files(data_dir: Path) -> dict[int, list[tuple[int, Path, Path]]]:
+def input_files(data_dir: Path) -> dict[int, tuple[Path, Path, Path]]:
     years = {}
-    prefix = "spectral_kernel_era5_"
-    suffix = "_multiple_profile"
-    for year_dir in sorted(data_dir.glob(f"{prefix}*{suffix}")):
-        year_text = year_dir.name.removeprefix(prefix).removesuffix(suffix)
+    prefix = "toa_flux_lw_"
+    for flux_path in sorted(data_dir.rglob(f"{prefix}*.nc")):
+        year_text = flux_path.stem.removeprefix(prefix)
         if not year_text.isdigit():
             continue
 
-        pairs = []
-        for month in range(1, 13):
-            mm = f"{month:02d}"
-            flux_path = (
-                year_dir
-                / "instant_TOA_SFC_spectral/lw/no_perturbation"
-                / f"TOA_SFC_all_clr_{mm}.nc"
-            )
-            htr_path = (
-                year_dir
-                / "generate_hrt/instant/lw/no_perturbation"
-                / f"hrt_broadband_all_clr_{mm}.nc"
-            )
-            if flux_path.exists() and htr_path.exists():
-                pairs.append((month, flux_path, htr_path))
-
-        if pairs:
-            years[int(year_text)] = pairs
+        year = int(year_text)
+        htr_path = flux_path.with_name(f"htr_lw_{year}.nc")
+        gpoint_path = flux_path.with_name(f"gpoints_{year}.nc")
+        if htr_path.exists() and gpoint_path.exists():
+            years[year] = (flux_path, htr_path, gpoint_path)
     return years
 
 
-def create_output(path: Path, year: int, band, level, latitude, longitude):
-    output = Dataset(path, "w", format="NETCDF4")
-    output.createDimension("time", None)
-    output.createDimension("latitude", len(latitude))
-    output.createDimension("longitude", len(longitude))
-    output.createDimension("band", len(band))
-    output.createDimension("level", len(level))
-    time = output.createVariable("time", "f8", ("time",))
-    time.units = f"hours since {year}-01-01 00:00:00"
-    time.calendar = "standard"
-    output.createVariable("latitude", "f4", ("latitude",))[:] = latitude
-    output.createVariable("longitude", "f4", ("longitude",))[:] = longitude
-    output.createVariable("band", "f4", ("band",))[:] = band
-    output.createVariable("level", "f4", ("level",))[:] = level
-    output.createVariable(
-        "toa_flux_lw",
-        "f4",
-        ("time", "latitude", "longitude", "band"),
-        zlib=True,
-        complevel=4,
-    )
-    output.createVariable(
-        "htr_lw",
-        "f4",
-        ("time", "level", "latitude", "longitude"),
-        fill_value=np.nan,
-        zlib=True,
-        complevel=4,
-    )
-    output.setncattr("year", year)
-    return output
+def preprocess_year(year, paths, output_dir):
+    flux_path, htr_path, gpoint_path = paths
+    with (
+        xr.open_dataset(flux_path) as flux,
+        xr.open_dataset(htr_path) as htr,
+        xr.open_dataset(gpoint_path) as gpoints,
+    ):
+        dataset = xr.merge((flux, htr, gpoints), join="exact")
+        dataset.attrs["year"] = year
+        encoding = {
+            name: {"zlib": True, "complevel": 4}
+            for name in ("toa_flux_lw", "htr_lw", "gpoints")
+        }
+        dataset.to_netcdf(output_dir / f"data_{year}.nc", encoding=encoding)
 
-
-def preprocess_year(year, pairs, output_dir):
-    _, first_flux, first_htr = pairs[0]
-    with Dataset(first_flux) as flux_ds, Dataset(first_htr) as htr_ds:
-        band = flux_ds.variables["band"][:]
-        level = htr_ds.variables["ilevel"][:]
-        latitude = flux_ds.variables["latitude"][:]
-        longitude = flux_ds.variables["longitude"][:]
-
-    output = create_output(
-        output_dir / f"data_{year}.nc",
-        year,
-        band,
-        level,
-        latitude,
-        longitude,
-    )
-    position = 0
-
-    try:
-        for month, flux_path, htr_path in pairs:
-            with Dataset(flux_path) as flux_ds, Dataset(htr_path) as htr_ds:
-                flux = flux_ds.variables["TOA_clr"]
-                htr = htr_ds.variables["hrt_clr"]
-
-                for time_index in range(flux.shape[0]):
-                    # up_down_net=1 is the upward TOA flux; index 0 in these files.
-                    file_time = flux_ds.variables["time"][time_index]
-                    date = datetime(year, month, 1) + timedelta(
-                        hours=(float(file_time) - 1) * 6
-                    )
-                    time = output.variables["time"]
-                    time[position] = date2num(date, time.units, time.calendar)
-                    output.variables["toa_flux_lw"][position] = flux[time_index, :, :, 0, :]
-                    output.variables["htr_lw"][position] = htr[time_index]
-                    position += 1
-    finally:
-        output.close()
-
-    print(f"{year}: {position} times")
+    print(f"{year}: {dataset.sizes['time']} times")
 
 
 def main():
     args = Parser().parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    files_by_year = input_files(args.data_dir)
-    for year, pairs in sorted(files_by_year.items()):
-        preprocess_year(year, pairs, args.output_dir)
+    for year, paths in input_files(args.data_dir).items():
+        preprocess_year(year, paths, args.output_dir)
 
 
 if __name__ == "__main__":

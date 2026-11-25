@@ -37,6 +37,7 @@ def combine(paths: list[Path], output_path: Path) -> int:
                 time_variable_names.append(varname)
 
         for varname, variable in first.variables.items():
+            filters = variable.filters()
             destination_kwargs[varname] = {
                 "varname": varname,
                 "datatype": variable.datatype,
@@ -44,8 +45,14 @@ def combine(paths: list[Path], output_path: Path) -> int:
                 "fill_value": (
                     np.nan if np.issubdtype(variable.dtype, np.floating) else False
                 ),
-                "zlib": variable.ndim > 0,
+                "zlib": filters["zlib"],
+                "complevel": filters["complevel"],
+                "shuffle": filters["shuffle"],
+                "fletcher32": filters["fletcher32"],
             }
+            chunking = variable.chunking()
+            if chunking != "contiguous":
+                destination_kwargs[varname]["chunksizes"] = chunking
             variable_attrs[varname] = {
                 attr: variable.getncattr(attr)
                 for attr in variable.ncattrs()
