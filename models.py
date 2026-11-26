@@ -73,3 +73,24 @@ class TransformerModel(nn.Module):
         predictions = self.out_proj(x)  # Shape: (B, 37, 1)
 
         return predictions
+
+
+class ControlFNN(FNN):
+    def __init__(self, input_dim, num_levels):
+        transformer = TransformerModel(num_bands=input_dim, num_levels=num_levels)
+        target = sum(parameter.numel() for parameter in transformer.parameters())
+        candidates = []
+        for first in range(1, target // (input_dim + 1)):
+            remaining = target - num_levels - (input_dim + 1) * first
+            denominator = first + num_levels + 1
+            if remaining > 0 and remaining % denominator == 0:
+                candidates.append((first, remaining // denominator))
+        if not candidates:
+            raise ValueError(
+                f"No two-layer FNN exactly matches {target} Transformer parameters"
+            )
+
+        hidden_layers = min(candidates, key=lambda sizes: abs(sizes[0] - sizes[1]))
+        super().__init__(input_dim, [*hidden_layers, num_levels])
+        self.hidden_layers = list(hidden_layers)
+        assert sum(parameter.numel() for parameter in self.parameters()) == target
