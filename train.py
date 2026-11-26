@@ -1,6 +1,7 @@
 # Train on band fluxes:
-# python train.py --model fnn --epochs 100 --train_year 2013 --test_year 2014
-# python train.py --model transformer --epochs 100 --train_year 2013 --test_year 2014
+# python train.py --model fnn --epochs 1 --train_year 2013 --test_year 2014
+# python train.py --model transformer --epochs 1 --train_year 2013 --test_year 2014
+# python train.py --model control_fnn --epochs 1 --train_year 2013 --test_year 2014
 #
 # Train on g-points:
 # python train.py --model fnn --input_variable gpoints --epochs 100 --train_year 2013 --test_year 2014
@@ -21,12 +22,12 @@ from tap import Tap
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from models import FNN, TransformerModel
+from models import ControlFNN, FNN, TransformerModel
 
 
 class Parser(Tap):
     data_dir: Path = Path("data/preprocessed")
-    model: Literal["fnn", "transformer"] = "transformer"
+    model: Literal["fnn", "control_fnn", "transformer"] = "transformer"
     input_variable: Literal["toa_flux_lw", "gpoints"] = "toa_flux_lw"
     excluded_band: int | None = None
     epochs: int = 1
@@ -227,6 +228,8 @@ def statistics(values):
 def make_model(name: str, num_bands: int, num_levels: int, hidden_layers):
     if name == "fnn":
         return FNN(num_bands, [*hidden_layers, num_levels])
+    if name == "control_fnn":
+        return ControlFNN(num_bands, num_levels)
     return TransformerModel(num_bands=num_bands, num_levels=num_levels)
 
 
@@ -377,7 +380,11 @@ def main():
             "htr_std": htr_std,
             "num_bands": train_fluxes.shape[1],
             "num_levels": train_htr.shape[1],
-            "hidden_layers": args.hidden_layers if args.model == "fnn" else None,
+            "hidden_layers": (
+                args.hidden_layers
+                if args.model == "fnn"
+                else getattr(model, "hidden_layers", None)
+            ),
         }
         checkpoint_name = args.model
         if args.model == "fnn":
