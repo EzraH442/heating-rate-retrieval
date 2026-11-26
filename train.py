@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+from comet_ml import Experiment
 import torch
 import xarray as xr
-from comet_ml import Experiment
 from tap import Tap
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
