@@ -1,3 +1,15 @@
+# Train on band fluxes:
+# python train.py --model fnn --epochs 100 --train_year 2013 --test_year 2014
+# python train.py --model transformer --epochs 100 --train_year 2013 --test_year 2014
+#
+# Train on g-points:
+# python train.py --model fnn --input_variable gpoints --epochs 100 --train_year 2013 --test_year 2014
+# python train.py --model transformer --input_variable gpoints --epochs 100 --train_year 2013 --test_year 2014
+#
+# Train both models without one band (example: band 5):
+# ./train_without_band.sh 5 --epochs 100 --train_year 2013 --test_year 2014
+
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +28,7 @@ class Parser(Tap):
     data_dir: Path = Path("data/preprocessed")
     model: Literal["fnn", "transformer"] = "transformer"
     input_variable: Literal["toa_flux_lw", "gpoints"] = "toa_flux_lw"
+    excluded_band: int | None = None
     epochs: int = 1
     batch_size: int = 1024
     learning_rate: float = 1e-3
@@ -31,10 +44,18 @@ class Parser(Tap):
 
 class RRTMGDataset(Dataset):
     def __init__(self, fluxes, heating_rates, flux_mean, flux_std, htr_mean, htr_std):
-        self.fluxes = torch.from_numpy((fluxes - flux_mean) / flux_std)
-        self.heating_rates = torch.from_numpy((heating_rates - htr_mean) / htr_std)
+        self.fluxes = fluxes
+        self.heating_rates = heating_rates
+        self.flux_mean = torch.from_numpy(flux_mean)
+        self.flux_std = torch.from_numpy(flux_std)
+        self.htr_mean = torch.from_numpy(htr_mean)
+        self.htr_std = torch.from_numpy(htr_std)
 
-        print("invalid targets:", np.count_nonzero(~np.isfinite(heating_rates)))
+        invalid_targets = sum(
+            np.count_nonzero(~np.isfinite(heating_rates[start : start + 8192]))
+            for start in range(0, len(heating_rates), 8192)
+        )
+        print("invalid targets:", invalid_targets)
         print("invalid means:", np.flatnonzero(~np.isfinite(htr_mean)))
         print("invalid stds:", np.flatnonzero(~np.isfinite(htr_std)))
 
@@ -43,7 +64,12 @@ class RRTMGDataset(Dataset):
         return len(self.fluxes)
 
     def __getitem__(self, index):
-        return self.fluxes[index], self.heating_rates[index]
+        fluxes = torch.from_numpy(self.fluxes[index])
+        heating_rates = torch.from_numpy(self.heating_rates[index])
+        return (
+            (fluxes - self.flux_mean) / self.flux_std,
+            (heating_rates - self.htr_mean) / self.htr_std,
+        )
 
 
 def load_data(
@@ -51,13 +77,27 @@ def load_data(
     train_year: int,
     test_year: int,
     input_variable: str = "toa_flux_lw",
+    excluded_band: int | None = None,
 ):
     if train_year == test_year:
         raise ValueError("Training and testing years must differ")
+    if excluded_band is not None and input_variable != "toa_flux_lw":
+        raise ValueError("--excluded_band only applies to band fluxes")
+
+    input_dimension = "gpoint" if input_variable == "gpoints" else "band"
+
+    def select_inputs(dataset):
+        inputs = dataset[input_variable]
+        if excluded_band is not None:
+            if not 1 <= excluded_band <= dataset.sizes["band"]:
+                raise ValueError(
+                    f"Band {excluded_band} is outside 1-{dataset.sizes['band']}"
+                )
+            indices = np.delete(np.arange(dataset.sizes["band"]), excluded_band - 1)
+            inputs = inputs.isel(band=indices)
+        return inputs
 
     def load(year):
-        fluxes = []
-        heating_rates = []
         year_path = data_dir / f"data_{year}.nc"
         paths = (
             [year_path]
@@ -66,22 +106,122 @@ def load_data(
         )
         if not paths:
             raise FileNotFoundError(f"No preprocessed data found for {year} in {data_dir}")
+
+        tmpdir = os.getenv("SLURM_TMPDIR")
+        if tmpdir:
+            total_samples = 0
+            input_size = level_size = None
+            for path in paths:
+                with xr.open_dataset(path) as dataset:
+                    inputs = select_inputs(dataset)
+                    input_size = input_size or inputs.sizes[input_dimension]
+                    level_size = level_size or dataset.sizes["level"]
+                    total_samples += (
+                        dataset.sizes["time"]
+                        * dataset.sizes["latitude"]
+                        * dataset.sizes["longitude"]
+                    )
+
+            key = input_variable
+            if excluded_band is not None:
+                key += f"_without_band_{excluded_band}"
+            input_path = Path(tmpdir) / f"{year}_{key}.npy"
+            target_path = Path(tmpdir) / f"{year}_{key}_htr_lw.npy"
+            expected_input_shape = (total_samples, input_size)
+            expected_target_shape = (total_samples, level_size)
+            if input_path.exists() and target_path.exists():
+                inputs = np.load(input_path, mmap_mode="r+")
+                targets = np.load(target_path, mmap_mode="r+")
+                if inputs.shape == expected_input_shape and targets.shape == expected_target_shape:
+                    return inputs, targets
+
+            temporary_input = input_path.with_suffix(".tmp.npy")
+            temporary_target = target_path.with_suffix(".tmp.npy")
+            inputs = np.lib.format.open_memmap(
+                temporary_input, mode="w+", dtype=np.float32, shape=expected_input_shape
+            )
+            targets = np.lib.format.open_memmap(
+                temporary_target, mode="w+", dtype=np.float32, shape=expected_target_shape
+            )
+            position = 0
+            with tqdm(total=total_samples, desc=f"stage {year}", unit="sample") as progress:
+                for path in paths:
+                    with xr.open_dataset(path) as dataset:
+                        source_inputs = select_inputs(dataset)
+                        for time_index in range(0, dataset.sizes["time"], 16):
+                            time_slice = slice(time_index, time_index + 16)
+                            x = source_inputs.isel(time=time_slice).transpose(
+                                "time", "latitude", "longitude", input_dimension
+                            ).values.reshape(-1, input_size)
+                            y = dataset.htr_lw.isel(time=time_slice).transpose(
+                                "time", "latitude", "longitude", "level"
+                            ).values.reshape(-1, level_size)
+                            end = position + len(x)
+                            inputs[position:end] = x
+                            targets[position:end] = y
+                            position = end
+                            progress.update(len(x))
+            inputs.flush()
+            targets.flush()
+            del inputs, targets
+            os.replace(temporary_input, input_path)
+            os.replace(temporary_target, target_path)
+            return (
+                np.load(input_path, mmap_mode="r+"),
+                np.load(target_path, mmap_mode="r+"),
+            )
+
+        fluxes = []
+        heating_rates = []
         for path in paths:
             with xr.open_dataset(path) as dataset:
-                input_dimension = "gpoint" if input_variable == "gpoints" else "band"
-                x = dataset[input_variable].transpose(
+                inputs = select_inputs(dataset)
+                x = inputs.transpose(
                     "time", "latitude", "longitude", input_dimension
-                ).values.reshape(-1, dataset.sizes[input_dimension])
+                ).values.reshape(-1, inputs.sizes[input_dimension])
                 y = dataset.htr_lw.transpose(
                     "time", "latitude", "longitude", "level"
                 ).values.reshape(-1, dataset.sizes["level"])
                 fluxes.append(x.astype(np.float32))
                 heating_rates.append(y.astype(np.float32))
+        if len(fluxes) == 1:
+            return fluxes[0], heating_rates[0]
         return np.concatenate(fluxes), np.concatenate(heating_rates)
 
     train_fluxes, train_htr = load(train_year)
     test_fluxes, test_htr = load(test_year)
     return train_fluxes, train_htr, test_fluxes, test_htr
+
+
+def statistics(values):
+    statistics_path = None
+    if isinstance(values, np.memmap):
+        statistics_path = Path(values.filename).with_suffix(".stats.npz")
+        if statistics_path.exists():
+            with np.load(statistics_path) as saved:
+                if saved["mean"].shape == (values.shape[1],):
+                    return saved["mean"], saved["std"]
+
+    count = np.zeros(values.shape[1], dtype=np.int64)
+    total = np.zeros(values.shape[1], dtype=np.float64)
+    for start in range(0, len(values), 8192):
+        chunk = np.asarray(values[start : start + 8192], dtype=np.float64)
+        count += np.sum(~np.isnan(chunk), axis=0)
+        total += np.nansum(chunk, axis=0)
+    mean = total / count
+
+    squared_difference = np.zeros(values.shape[1], dtype=np.float64)
+    for start in range(0, len(values), 8192):
+        chunk = np.asarray(values[start : start + 8192], dtype=np.float64)
+        squared_difference += np.nansum((chunk - mean) ** 2, axis=0)
+    std = np.sqrt(squared_difference / count)
+    mean = mean.astype(np.float32)
+    std = np.maximum(std, 1e-6).astype(np.float32)
+    if statistics_path is not None:
+        temporary = statistics_path.with_suffix(".tmp.npz")
+        np.savez(temporary, mean=mean, std=std)
+        os.replace(temporary, statistics_path)
+    return mean, std
 
 
 def make_model(name: str, num_bands: int, num_levels: int, hidden_layers):
@@ -108,20 +248,24 @@ def main():
     args = Parser().parse_args()
     if not args.hidden_layers or any(size <= 0 for size in args.hidden_layers):
         raise ValueError("--hidden_layers must contain positive integers")
+    if args.excluded_band is not None and not 1 <= args.excluded_band <= 16:
+        raise ValueError("--excluded_band must be between 1 and 16")
     experiment = Experiment(project_name=args.comet_project, parse_args=False)
     experiment.log_parameters(args.as_dict())
 
     torch.manual_seed(args.seed)
     train_fluxes, train_htr, test_fluxes, test_htr = load_data(
-        args.data_dir, args.train_year, args.test_year, args.input_variable
+        args.data_dir,
+        args.train_year,
+        args.test_year,
+        args.input_variable,
+        args.excluded_band,
     )
     if not len(train_fluxes):
         raise ValueError("No training profiles found")
     # Axis 0 is the flattened (time, latitude, longitude) sample dimension.
-    flux_mean = np.nanmean(train_fluxes, axis=0)
-    flux_std = np.maximum(np.nanstd(train_fluxes, axis=0), 1e-6)
-    htr_mean = np.nanmean(train_htr, axis=0)
-    htr_std = np.maximum(np.nanstd(train_htr, axis=0), 1e-6)
+    flux_mean, flux_std = statistics(train_fluxes)
+    htr_mean, htr_std = statistics(train_htr)
     invalid_htr_levels = np.flatnonzero(
         ~np.isfinite(htr_mean) | ~np.isfinite(htr_std)
     )
@@ -172,6 +316,11 @@ def main():
                 f"Checkpoint input is {checkpoint.get('input_variable', 'toa_flux_lw')!r}, "
                 f"not {args.input_variable!r}"
             )
+        if checkpoint.get("excluded_band") != args.excluded_band:
+            raise ValueError(
+                f"Checkpoint excluded band is {checkpoint.get('excluded_band')!r}, "
+                f"not {args.excluded_band!r}"
+            )
         if args.model == "fnn" and checkpoint.get("hidden_layers", [128, 128]) != args.hidden_layers:
             raise ValueError(
                 f"Checkpoint hidden layers are {checkpoint.get('hidden_layers', [128, 128])}, "
@@ -218,6 +367,7 @@ def main():
             "epoch": epoch,
             "model_name": args.model,
             "input_variable": args.input_variable,
+            "excluded_band": args.excluded_band,
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
             "best_validation_loss": best_validation_loss,
@@ -234,6 +384,8 @@ def main():
             checkpoint_name += "_" + "x".join(map(str, args.hidden_layers))
         if args.input_variable == "gpoints":
             checkpoint_name += "_gpoints"
+        if args.excluded_band is not None:
+            checkpoint_name += f"_without_band_{args.excluded_band}"
         save_checkpoint(args.checkpoint_dir / f"{checkpoint_name}_latest.pt", state)
         if is_best:
             save_checkpoint(args.checkpoint_dir / f"{checkpoint_name}_best.pt", state)
