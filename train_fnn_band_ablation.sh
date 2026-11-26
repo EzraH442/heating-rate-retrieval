@@ -17,6 +17,7 @@ module load cuda/12.2
 module load mpi4py/4.1.0
 module load scipy-stack
 module load cdo
+module load httpproxy
 
 source ~/venv/bin/activate
 
