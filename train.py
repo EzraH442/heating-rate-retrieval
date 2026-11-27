@@ -108,8 +108,9 @@ def load_data(
         if not paths:
             raise FileNotFoundError(f"No preprocessed data found for {year} in {data_dir}")
 
-        tmpdir = os.getenv("SLURM_TMPDIR")
-        if tmpdir:
+        staging_dir = Path.home() / "links" / "scratch"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        if staging_dir:
             total_samples = 0
             input_size = level_size = None
             for path in paths:
@@ -126,14 +127,21 @@ def load_data(
             key = input_variable
             if excluded_band is not None:
                 key += f"_without_band_{excluded_band}"
-            input_path = Path(tmpdir) / f"{year}_{key}.npy"
-            target_path = Path(tmpdir) / f"{year}_{key}_htr_lw.npy"
+            input_path = staging_dir / f"{year}_{key}.npy"
+            target_path = staging_dir / f"{year}_{key}_htr_lw.npy"
             expected_input_shape = (total_samples, input_size)
             expected_target_shape = (total_samples, level_size)
             if input_path.exists() and target_path.exists():
                 inputs = np.load(input_path, mmap_mode="r+")
                 targets = np.load(target_path, mmap_mode="r+")
-                if inputs.shape == expected_input_shape and targets.shape == expected_target_shape:
+                cache_is_current = min(
+                    input_path.stat().st_mtime, target_path.stat().st_mtime
+                ) >= max(path.stat().st_mtime for path in paths)
+                if (
+                    inputs.shape == expected_input_shape
+                    and targets.shape == expected_target_shape
+                    and cache_is_current
+                ):
                     return inputs, targets
 
             temporary_input = input_path.with_suffix(".tmp.npy")
@@ -165,29 +173,14 @@ def load_data(
             inputs.flush()
             targets.flush()
             del inputs, targets
+            input_path.with_suffix(".stats.npz").unlink(missing_ok=True)
+            target_path.with_suffix(".stats.npz").unlink(missing_ok=True)
             os.replace(temporary_input, input_path)
             os.replace(temporary_target, target_path)
             return (
                 np.load(input_path, mmap_mode="r+"),
                 np.load(target_path, mmap_mode="r+"),
             )
-
-        fluxes = []
-        heating_rates = []
-        for path in paths:
-            with xr.open_dataset(path) as dataset:
-                inputs = select_inputs(dataset)
-                x = inputs.transpose(
-                    "time", "latitude", "longitude", input_dimension
-                ).values.reshape(-1, inputs.sizes[input_dimension])
-                y = dataset.htr_lw.transpose(
-                    "time", "latitude", "longitude", "level"
-                ).values.reshape(-1, dataset.sizes["level"])
-                fluxes.append(x.astype(np.float32))
-                heating_rates.append(y.astype(np.float32))
-        if len(fluxes) == 1:
-            return fluxes[0], heating_rates[0]
-        return np.concatenate(fluxes), np.concatenate(heating_rates)
 
     train_fluxes, train_htr = load(train_year)
     test_fluxes, test_htr = load(test_year)
@@ -253,9 +246,6 @@ def main():
         raise ValueError("--hidden_layers must contain positive integers")
     if args.excluded_band is not None and not 1 <= args.excluded_band <= 16:
         raise ValueError("--excluded_band must be between 1 and 16")
-    experiment = Experiment(project_name=args.comet_project, parse_args=False)
-    experiment.log_parameters(args.as_dict())
-
     torch.manual_seed(args.seed)
     train_fluxes, train_htr, test_fluxes, test_htr = load_data(
         args.data_dir,
@@ -304,6 +294,18 @@ def main():
         train_htr.shape[1],
         args.hidden_layers,
     ).to(device)
+    if args.model == "control_fnn":
+        args.hidden_layers = model.hidden_layers
+    experiment = Experiment(project_name=args.comet_project, parse_args=False)
+    parameters = args.as_dict()
+    parameters["num_parameters"] = sum(
+        parameter.numel() for parameter in model.parameters()
+    )
+    experiment.log_parameters(parameters)
+    print(
+        f"{args.model}: hidden_layers={getattr(model, 'hidden_layers', None)}, "
+        f"parameters={parameters['num_parameters']}"
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
     start_epoch = 0
     best_validation_loss = float("inf")
@@ -387,7 +389,7 @@ def main():
             ),
         }
         checkpoint_name = args.model
-        if args.model == "fnn":
+        if args.model in {"fnn", "control_fnn"}:
             checkpoint_name += "_" + "x".join(map(str, args.hidden_layers))
         if args.input_variable == "gpoints":
             checkpoint_name += "_gpoints"
