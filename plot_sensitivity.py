@@ -1,0 +1,179 @@
+# python plot_sensitivity.py --checkpoint checkpoints/fnn_128x128_best.pt \
+#   --latitude 45 --longitude 0 --time 2014-07-01T12
+
+import argparse
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import xarray as xr
+from matplotlib.colors import TwoSlopeNorm
+
+from plot_zonal_metrics import make_model
+
+
+BAND_EDGES = np.array(
+    [
+        10,
+        350,
+        500,
+        630,
+        700,
+        820,
+        980,
+        1080,
+        1180,
+        1390,
+        1480,
+        1800,
+        2080,
+        2250,
+        2380,
+        2600,
+        3250,
+    ]
+)
+GPOINTS_PER_BAND = np.array(
+    [10, 12, 16, 14, 16, 8, 12, 8, 12, 6, 8, 8, 4, 2, 2, 2]
+)
+
+
+def coordinate_edges(centers):
+    centers = np.asarray(centers)
+    midpoints = (centers[:-1] + centers[1:]) / 2
+    return np.concatenate(
+        (
+            [centers[0] - (midpoints[0] - centers[0])],
+            midpoints,
+            [centers[-1] + (centers[-1] - midpoints[-1])],
+        )
+    )
+
+
+def gpoint_edges():
+    pieces = [
+        np.linspace(lower, upper, count + 1)[:-1]
+        for lower, upper, count in zip(
+            BAND_EDGES[:-1], BAND_EDGES[1:], GPOINTS_PER_BAND
+        )
+    ]
+    return np.r_[np.concatenate(pieces), BAND_EDGES[-1]]
+
+
+def spectral_grid(sensitivity, input_variable, excluded_band):
+    if input_variable == "gpoints":
+        return gpoint_edges(), sensitivity
+    if excluded_band is None:
+        return BAND_EDGES, sensitivity
+    expanded = np.full((sensitivity.shape[0], 16), np.nan)
+    expanded[:, np.arange(16) != excluded_band - 1] = sensitivity
+    return BAND_EDGES, expanded
+
+
+def load_input(data_dir, checkpoint, latitude, longitude, timestamp):
+    timestamp = np.datetime64(timestamp)
+    year = int(np.datetime_as_string(timestamp, unit="Y"))
+    path = data_dir / f"data_{year}.nc"
+    with xr.open_dataset(path) as data:
+        time_index = data.indexes["time"].get_indexer([timestamp])[0]
+        if time_index < 0:
+            raise ValueError(f"{timestamp} is not present in {path}")
+        latitude_index = abs(data.latitude.values - latitude).argmin()
+        longitude_index = abs(data.longitude.values - longitude).argmin()
+        variable = checkpoint.get("input_variable", "toa_flux_lw")
+        dimension = "gpoint" if variable == "gpoints" else "band"
+        inputs = data[variable].isel(
+            time=time_index,
+            latitude=latitude_index,
+            longitude=longitude_index,
+        ).transpose(dimension).values
+        excluded_band = checkpoint.get("excluded_band")
+        if excluded_band is not None:
+            inputs = np.delete(inputs, excluded_band - 1)
+        return (
+            inputs.astype(np.float32),
+            data.level.values,
+            float(data.latitude.values[latitude_index]),
+            float(data.longitude.values[longitude_index]),
+        )
+
+
+def model_sensitivity(model, checkpoint, inputs, device):
+    flux_mean = torch.as_tensor(checkpoint["flux_mean"], device=device)
+    flux_std = torch.as_tensor(checkpoint["flux_std"], device=device)
+    htr_mean = torch.as_tensor(checkpoint["htr_mean"], device=device)
+    htr_std = torch.as_tensor(checkpoint["htr_std"], device=device)
+    inputs = torch.as_tensor(inputs, device=device).requires_grad_(True)
+
+    def predict(raw_inputs):
+        normalized = (raw_inputs - flux_mean) / flux_std
+        return (
+            model(normalized.unsqueeze(0)).squeeze(0).squeeze(-1) * htr_std
+            + htr_mean
+        )
+
+    return torch.autograd.functional.jacobian(predict, inputs).detach().cpu().numpy()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Plot model heating-rate sensitivity to TOA spectral fluxes."
+    )
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--latitude", type=float, required=True)
+    parser.add_argument("--longitude", type=float, required=True)
+    parser.add_argument("--time", required=True)
+    parser.add_argument("--data_dir", type=Path, default=Path("data/preprocessed"))
+    parser.add_argument("--output", type=Path, default=Path("sensitivity.png"))
+    args = parser.parse_args()
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    model = make_model(checkpoint).to(device)
+    model.load_state_dict(checkpoint["model_state"])
+    model.eval()
+    inputs, levels, latitude, longitude = load_input(
+        args.data_dir,
+        checkpoint,
+        args.latitude,
+        args.longitude,
+        args.time,
+    )
+    if len(inputs) != checkpoint["num_bands"]:
+        raise ValueError(
+            f"Checkpoint expects {checkpoint['num_bands']} inputs, got {len(inputs)}"
+        )
+    sensitivity = model_sensitivity(model, checkpoint, inputs, device)
+    edges, sensitivity = spectral_grid(
+        sensitivity,
+        checkpoint.get("input_variable", "toa_flux_lw"),
+        checkpoint.get("excluded_band"),
+    )
+
+    limit = max(float(np.nanmax(np.abs(sensitivity))), np.finfo(float).eps)
+    figure, axis = plt.subplots(figsize=(12, 8), constrained_layout=True)
+    image = axis.pcolormesh(
+        edges,
+        coordinate_edges(levels),
+        sensitivity,
+        cmap="RdBu_r",
+        norm=TwoSlopeNorm(vmin=-limit, vcenter=0, vmax=limit),
+        shading="flat",
+    )
+    axis.set(xlabel="Wavenumber (cm⁻¹)", ylabel="Pressure level (hPa)")
+    axis.set_title(
+        f"Heating-rate sensitivity at lat={latitude:g}°, lon={longitude:g}°\n"
+        f"{args.time}"
+    )
+    axis.set_yscale("log")
+    axis.set_ylim(np.max(levels), np.min(levels))
+    figure.colorbar(image, ax=axis, label="∂ heating rate / ∂ TOA flux")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(args.output, dpi=200)
+    plt.close(figure)
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()
