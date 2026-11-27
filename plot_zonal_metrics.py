@@ -1,6 +1,7 @@
+# python plot_zonal_metrics.py --checkpoint checkpoints/fnn_128x128_best.pt
+
 import os
 from pathlib import Path
-from typing import Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -15,17 +16,14 @@ from train import load_data
 
 
 class Parser(Tap):
-    checkpoint: Path | None = None
+    checkpoint: Path
     climatology: Path = Path("checkpoints/climatology.nc")
     data_dir: Path = Path("data/preprocessed")
     results_dir: Path = Path("results/zonal_metrics")
-    output: Path | None = None
-    batch_size: int = 4096
-    device: Literal["cpu", "cuda"] = "cpu"
-    recompute: bool = False
-    profile_longitude: float = 0.0
     train_year: int = 2013
     test_year: int = 2014
+    batch_size: int = 4096
+    recompute: bool = False
 
 
 def update_metrics(total, squared, count, predictions, targets):
@@ -109,7 +107,6 @@ def evaluate(
     checkpoint,
     batch_size,
     device,
-    profile_longitude,
     staged_inputs=None,
     staged_targets=None,
     staged_predictions=None,
@@ -125,19 +122,6 @@ def evaluate(
     }
     months = dataset.time.dt.month.values
     hours = dataset.time.dt.hour.values
-    unique_hours = np.unique(hours)
-    profile_time_indices = [
-        int(np.flatnonzero(hours == hour)[0]) for hour in unique_hours
-    ]
-    requested_latitudes = np.array([0, 15, 30, 45, 60, 75])
-    latitude_indices = np.abs(
-        dataset.latitude.values[:, None] - requested_latitudes
-    ).argmin(axis=0)
-    longitude_index = np.abs(
-        dataset.longitude.values - profile_longitude
-    ).argmin()
-    profile_samples = []
-
     for time_index in tqdm(range(dataset.sizes["time"]), desc="Evaluating"):
         targets = (
             staged_time_slice(staged_targets, time_index, nlat * nlon).reshape(
@@ -196,31 +180,10 @@ def evaluate(
             *accumulators["fnn_masked"], predictions, masked_targets
         )
 
-        if time_index in profile_time_indices:
-            profile_samples.append(
-                {
-                    "truth": targets[latitude_indices, longitude_index],
-                    "climatology": baseline[latitude_indices, longitude_index],
-                    "fnn": predictions[latitude_indices, longitude_index],
-                    "time": dataset.time.values[time_index],
-                }
-            )
-
     metrics = {
         name: finish_metrics(*values) for name, values in accumulators.items()
     }
-    profiles = {
-        name: np.stack([sample[name] for sample in profile_samples])
-        for name in ("truth", "climatology", "fnn")
-    }
-    profiles.update(
-        {
-            "latitude": dataset.latitude.values[latitude_indices],
-            "longitude": dataset.longitude.values[longitude_index],
-            "time": np.array([sample["time"] for sample in profile_samples]),
-        }
-    )
-    return metrics, profiles
+    return metrics
 
 
 def plot(metrics, latitude, level, output, title=None):
@@ -329,7 +292,6 @@ def plot(metrics, latitude, level, output, title=None):
 
 def save_metrics(
     metrics,
-    profiles,
     latitude,
     level,
     train_year,
@@ -353,13 +315,6 @@ def save_metrics(
             ("split", "latitude", "level"),
             np.stack([metrics[split][model][1] for split in splits]),
         )
-    dataset = dataset.assign_coords(
-        profile=np.arange(len(profiles["latitude"])),
-        profile_time=np.arange(len(profiles["time"])),
-        profile_latitude=("profile", profiles["latitude"]),
-        profile_timestamp=("profile_time", profiles["time"]),
-    )
-    dataset.attrs["profile_longitude"] = float(profiles["longitude"])
     dataset.attrs.update(
         {
             "train_year": train_year,
@@ -367,11 +322,6 @@ def save_metrics(
             "absolute_heating_rate_mask_threshold": 99.0,
         }
     )
-    for name in ("truth", "climatology", "fnn"):
-        dataset[f"profile_{name}"] = (
-            ("profile_time", "profile", "level"),
-            profiles[name],
-        )
     dataset.to_netcdf(path)
 
 
@@ -395,11 +345,12 @@ def main():
     args = Parser().parse_args()
     if args.train_year == args.test_year:
         raise ValueError("Training and testing years must differ")
-    checkpoint_name = args.checkpoint.stem if args.checkpoint else "default"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    checkpoint_name = args.checkpoint.stem
     results_dir = args.results_dir / checkpoint_name
     results_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = results_dir / "zonal_metrics.nc"
-    output = args.output or results_dir / "zonal_metrics.png"
+    output = results_dir / "zonal_metrics.png"
     prediction_paths = {
         year: Path.home()
         / "links"
@@ -411,9 +362,6 @@ def main():
     if metrics_path.exists():
         with xr.open_dataset(metrics_path) as cached:
             cache_complete = all(
-                f"profile_{name}" in cached
-                for name in ("truth", "climatology", "fnn")
-            ) and all(
                 f"{model}_{metric}" in cached
                 for model in (
                     "climatology",
@@ -424,25 +372,21 @@ def main():
                 for metric in ("mbe", "rmse")
             ) and all(
                 (
-                    cached.profile_truth.ndim == 3,
                     "split" in cached.coords,
                     set(cached.split.values) == {"train", "test"},
                     cached.attrs.get("train_year") == args.train_year,
                     cached.attrs.get("test_year") == args.test_year,
-                    args.checkpoint is None
-                    or all(path.exists() for path in prediction_paths.values()),
+                    all(path.exists() for path in prediction_paths.values()),
                 )
             )
 
     if cache_complete and not args.recompute:
         print(f"Loading {metrics_path}")
     else:
-        if args.checkpoint is None:
-            raise ValueError("--checkpoint is required when computing metrics")
         checkpoint = torch.load(
-            args.checkpoint, map_location=args.device, weights_only=False
+            args.checkpoint, map_location=device, weights_only=False
         )
-        model = make_model(checkpoint).to(args.device)
+        model = make_model(checkpoint).to(device)
         model.load_state_dict(checkpoint["model_state"])
         model.eval()
 
@@ -455,7 +399,6 @@ def main():
         )
 
         split_metrics = {}
-        profiles = None
         with xr.open_dataarray(args.climatology) as climatology:
             if (
                 climatology.attrs.get("train_year") != args.train_year
@@ -498,14 +441,13 @@ def main():
                             dtype=np.float32,
                             shape=prediction_shape,
                         )
-                    metrics, split_profiles = evaluate(
+                    metrics = evaluate(
                         data,
                         aligned_climatology,
                         model,
                         checkpoint,
                         args.batch_size,
-                        args.device,
-                        args.profile_longitude,
+                        device,
                         staged[0 if split == "train" else 2],
                         staged[1 if split == "train" else 3],
                         predictions,
@@ -520,12 +462,10 @@ def main():
                         print(f"Loading {prediction_path}")
                     split_metrics[split] = metrics
                     if split == "test":
-                        profiles = split_profiles
                         latitude = data.latitude.values
                         level = data.level.values
         save_metrics(
             split_metrics,
-            profiles,
             latitude,
             level,
             args.train_year,

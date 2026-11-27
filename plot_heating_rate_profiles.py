@@ -1,4 +1,5 @@
-# python plot_heating_rate_profiles.py results/zonal_metrics/<checkpoint>/zonal_metrics.nc
+# python plot_heating_rate_profiles.py --checkpoint checkpoints/fnn_128x128_best.pt \
+#   --latitude 45 --longitude 0 --time 2014-07-01T12
 
 import argparse
 from pathlib import Path
@@ -8,69 +9,108 @@ import numpy as np
 import xarray as xr
 
 
-def plot_profiles(path, output_dir):
-    outputs = []
-    with xr.open_dataset(path) as dataset:
-        for time_index, timestamp in enumerate(dataset.profile_timestamp.values):
-            figure, axes = plt.subplots(
-                2,
-                3,
-                figsize=(13, 9),
-                sharex=True,
-                sharey=True,
-                constrained_layout=True,
+DATA_DIR = Path("data/preprocessed")
+CLIMATOLOGY = Path("checkpoints/climatology.nc")
+
+
+def load_profile(checkpoint, latitude, longitude, timestamp):
+    timestamp = np.datetime64(timestamp)
+    year = int(np.datetime_as_string(timestamp, unit="Y"))
+    data_path = DATA_DIR / f"data_{year}.nc"
+    prediction_path = (
+        Path.home()
+        / "links"
+        / "scratch"
+        / f"{checkpoint.stem}_{year}_predictions.npy"
+    )
+    if not prediction_path.exists():
+        raise FileNotFoundError(
+            f"{prediction_path} does not exist; run plot_zonal_metrics.py first"
+        )
+    if prediction_path.stat().st_mtime < max(
+        checkpoint.stat().st_mtime, data_path.stat().st_mtime
+    ):
+        raise ValueError(
+            f"{prediction_path} is stale; rerun plot_zonal_metrics.py"
+        )
+
+    with xr.open_dataset(data_path) as data:
+        time_index = data.indexes["time"].get_indexer([timestamp])[0]
+        if time_index < 0:
+            raise ValueError(f"{timestamp} is not present in {data_path}")
+        latitude_index = abs(data.latitude.values - latitude).argmin()
+        longitude_index = abs(data.longitude.values - longitude).argmin()
+        nlat = data.sizes["latitude"]
+        nlon = data.sizes["longitude"]
+        predictions = np.load(prediction_path, mmap_mode="r")
+        expected_shape = (
+            data.sizes["time"] * nlat * nlon,
+            data.sizes["level"],
+        )
+        if predictions.shape != expected_shape:
+            raise ValueError(
+                f"{prediction_path} has shape {predictions.shape}, expected {expected_shape}"
             )
-            time = np.datetime_as_string(timestamp, unit="h")
-            for profile_index, axis in enumerate(axes.flat):
-                axis.plot(
-                    dataset.profile_truth[time_index, profile_index],
-                    dataset.level,
-                    label="Truth",
-                )
-                axis.plot(
-                    dataset.profile_climatology[time_index, profile_index],
-                    dataset.level,
-                    label="Climatology",
-                )
-                axis.plot(
-                    dataset.profile_fnn[time_index, profile_index],
-                    dataset.level,
-                    label="Model",
-                )
-                axis.set_title(
-                    f"lat={dataset.profile_latitude.values[profile_index]:g}°, "
-                    f"lon={dataset.attrs['profile_longitude']:g}°\n{time}"
-                )
-                axis.grid(alpha=0.3)
-            for axis in axes[:, 0]:
-                axis.set_ylabel("Pressure level (hPa)")
-            for axis in axes[-1]:
-                axis.set_xlabel("Heating rate")
-            axes[0, 0].set_yscale("log")
-            axes[0, 0].set_ylim(1000, 1)
-            axes[0, 0].legend()
-            hour = np.datetime_as_string(timestamp, unit="h")[-2:]
-            output = output_dir / f"heating_rate_profiles_{hour}UTC.png"
-            figure.savefig(output, dpi=200)
-            plt.close(figure)
-            outputs.append(output)
-    return outputs
+        flat_index = (time_index * nlat + latitude_index) * nlon + longitude_index
+        truth = data.htr_lw.isel(
+            time=time_index,
+            latitude=latitude_index,
+            longitude=longitude_index,
+        ).values
+        level = data.level.values
+        selected_latitude = float(data.latitude.values[latitude_index])
+        selected_longitude = float(data.longitude.values[longitude_index])
+
+    with xr.open_dataarray(CLIMATOLOGY) as climatology:
+        baseline = climatology.sel(
+            month=timestamp.astype("datetime64[M]").astype(int) % 12 + 1,
+            hr=(timestamp - timestamp.astype("datetime64[D]"))
+            .astype("timedelta64[h]")
+            .astype(int),
+            latitude=selected_latitude,
+            longitude=selected_longitude,
+            level=level,
+        ).values
+    return (
+        level,
+        truth,
+        baseline,
+        np.asarray(predictions[flat_index]),
+        selected_latitude,
+        selected_longitude,
+    )
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Plot individual profiles cached by plot_zonal_metrics.py."
-    )
-    parser.add_argument("metrics", type=Path)
-    parser.add_argument("--output_dir", type=Path)
+    parser = argparse.ArgumentParser(description="Plot one cached heating-rate profile.")
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--latitude", type=float, required=True)
+    parser.add_argument("--longitude", type=float, required=True)
+    parser.add_argument("--time", required=True)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    if not args.metrics.exists():
-        raise FileNotFoundError(args.metrics)
-    output_dir = args.output_dir or args.metrics.parent
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for output in plot_profiles(args.metrics, output_dir):
-        print(output)
+    level, truth, baseline, prediction, latitude, longitude = load_profile(
+        args.checkpoint, args.latitude, args.longitude, args.time
+    )
+    figure, axis = plt.subplots(figsize=(6, 8), constrained_layout=True)
+    axis.plot(truth, level, label="Truth")
+    axis.plot(baseline, level, label="Climatology")
+    axis.plot(prediction, level, label="Model")
+    axis.set(xlabel="Heating rate", ylabel="Pressure level (hPa)")
+    axis.set_title(f"lat={latitude:g}°, lon={longitude:g}°\n{args.time}")
+    axis.set_yscale("log")
+    axis.set_ylim(1000, 1)
+    axis.grid(alpha=0.3)
+    axis.legend()
+
+    output = args.output or Path(
+        f"heating_rate_profile_{args.checkpoint.stem}_{args.time.replace(':', '')}.png"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output, dpi=200)
+    plt.close(figure)
+    print(output)
 
 
 if __name__ == "__main__":
