@@ -94,3 +94,19 @@ class ControlFNN(FNN):
         super().__init__(input_dim, [*hidden_layers, num_levels])
         self.hidden_layers = list(hidden_layers)
         assert sum(parameter.numel() for parameter in self.parameters()) == target
+
+
+def model_from_checkpoint(checkpoint):
+    if checkpoint["model_name"] == "fnn":
+        return FNN(
+            checkpoint["num_bands"],
+            [*checkpoint.get("hidden_layers", [128, 128]), checkpoint["num_levels"]],
+        )
+    if checkpoint["model_name"] == "control_fnn":
+        return ControlFNN(checkpoint["num_bands"], checkpoint["num_levels"])
+    if checkpoint["model_name"] == "transformer":
+        return TransformerModel(
+            num_bands=checkpoint["num_bands"],
+            num_levels=checkpoint["num_levels"],
+        )
+    raise ValueError(f"Unknown model {checkpoint['model_name']!r}")

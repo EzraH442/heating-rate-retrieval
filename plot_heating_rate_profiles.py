@@ -8,6 +8,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 
+from evaluate_model import load_predictions, prediction_shape
+
 
 DATA_DIR = Path("data/preprocessed")
 CLIMATOLOGY = Path("checkpoints/climatology.nc")
@@ -45,22 +47,6 @@ def load_profile(checkpoint, latitude, longitude, timestamp):
     timestamp = np.datetime64(timestamp)
     year = int(np.datetime_as_string(timestamp, unit="Y"))
     data_path = DATA_DIR / f"data_{year}.nc"
-    prediction_path = (
-        Path.home()
-        / "links"
-        / "scratch"
-        / f"{checkpoint.stem}_{year}_predictions.npy"
-    )
-    if not prediction_path.exists():
-        raise FileNotFoundError(
-            f"{prediction_path} does not exist; run plot_zonal_metrics.py first"
-        )
-    if prediction_path.stat().st_mtime < max(
-        checkpoint.stat().st_mtime, data_path.stat().st_mtime
-    ):
-        raise ValueError(
-            f"{prediction_path} is stale; rerun plot_zonal_metrics.py"
-        )
 
     with xr.open_dataset(data_path) as data:
         time_index = data.indexes["time"].get_indexer([timestamp])[0]
@@ -70,15 +56,9 @@ def load_profile(checkpoint, latitude, longitude, timestamp):
         longitude_index = abs(data.longitude.values - longitude).argmin()
         nlat = data.sizes["latitude"]
         nlon = data.sizes["longitude"]
-        predictions = np.load(prediction_path, mmap_mode="r")
-        expected_shape = (
-            data.sizes["time"] * nlat * nlon,
-            data.sizes["level"],
+        predictions = load_predictions(
+            checkpoint, data_path, prediction_shape(data)
         )
-        if predictions.shape != expected_shape:
-            raise ValueError(
-                f"{prediction_path} has shape {predictions.shape}, expected {expected_shape}"
-            )
         flat_index = (time_index * nlat + latitude_index) * nlon + longitude_index
         truth = data.htr_lw.isel(
             time=time_index,

@@ -1,18 +1,15 @@
 # python plot_zonal_metrics.py --checkpoint checkpoints/fnn_128x128_best.pt
 
-import os
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
 import xarray as xr
 from matplotlib.colors import ListedColormap, Normalize, TwoSlopeNorm
 from tap import Tap
 from tqdm import tqdm
 
-from models import FNN, ControlFNN, TransformerModel
-from train import load_data
+from evaluate_model import load_predictions, prediction_path, prediction_shape
 
 
 class Parser(Tap):
@@ -22,7 +19,6 @@ class Parser(Tap):
     results_dir: Path = Path("results/zonal_metrics")
     train_year: int = 2013
     test_year: int = 2014
-    batch_size: int = 4096
     recompute: bool = False
 
 
@@ -39,6 +35,10 @@ def mask_extreme_heating_rates(targets):
     return np.where(np.abs(targets) > 99, np.nan, targets)
 
 
+def mask_predictions(predictions, masked_targets):
+    return np.where(np.isfinite(masked_targets), predictions, np.nan)
+
+
 def finish_metrics(total, squared, count):
     if not np.any(count):
         raise ValueError("No finite test targets")
@@ -49,68 +49,15 @@ def finish_metrics(total, squared, count):
     return mbe, np.sqrt(mse)
 
 
-def make_model(checkpoint):
-    if checkpoint["model_name"] == "fnn":
-        return FNN(
-            checkpoint["num_bands"],
-            [*checkpoint.get("hidden_layers", [128, 128]), checkpoint["num_levels"]],
-        )
-    if checkpoint["model_name"] == "control_fnn":
-        return ControlFNN(checkpoint["num_bands"], checkpoint["num_levels"])
-    if checkpoint["model_name"] == "transformer":
-        return TransformerModel(
-            num_bands=checkpoint["num_bands"],
-            num_levels=checkpoint["num_levels"],
-        )
-    raise ValueError(f"Unknown model {checkpoint['model_name']!r}")
-
-
-def checkpoint_inputs(dataset, checkpoint, time_index):
-    variable = checkpoint.get("input_variable", "toa_flux_lw")
-    dimension = "gpoint" if variable == "gpoints" else "band"
-    values = dataset[variable].isel(time=time_index).transpose(
-        "latitude", "longitude", dimension
-    ).values.reshape(-1, dataset.sizes[dimension])
-    excluded_band = checkpoint.get("excluded_band")
-    if excluded_band is not None:
-        values = np.delete(values, excluded_band - 1, axis=1)
-    if values.shape[1] != checkpoint["num_bands"]:
-        raise ValueError(
-            f"Checkpoint expects {checkpoint['num_bands']} inputs, "
-            f"but {variable} provides {values.shape[1]}"
-        )
-    return values
-
-
 def staged_time_slice(values, time_index, samples_per_time):
     start = time_index * samples_per_time
     return np.asarray(values[start : start + samples_per_time])
 
 
-def cached_predictions(path, shape, sources):
-    if not path.exists():
-        return None
-    predictions = np.load(path, mmap_mode="r")
-    if (
-        predictions.shape != shape
-        or predictions.dtype != np.float32
-        or path.stat().st_mtime < max(source.stat().st_mtime for source in sources)
-    ):
-        return None
-    return predictions
-
-
 def evaluate(
     dataset,
     climatology,
-    model,
-    checkpoint,
-    batch_size,
-    device,
-    staged_inputs=None,
-    staged_targets=None,
-    staged_predictions=None,
-    write_predictions=False,
+    predictions,
 ):
     nlat = dataset.sizes["latitude"]
     nlon = dataset.sizes["longitude"]
@@ -123,15 +70,9 @@ def evaluate(
     months = dataset.time.dt.month.values
     hours = dataset.time.dt.hour.values
     for time_index in tqdm(range(dataset.sizes["time"]), desc="Evaluating"):
-        targets = (
-            staged_time_slice(staged_targets, time_index, nlat * nlon).reshape(
-                nlat, nlon, nlevel
-            )
-            if staged_targets is not None
-            else dataset.htr_lw.isel(time=time_index)
-            .transpose("latitude", "longitude", "level")
-            .values
-        )
+        targets = dataset.htr_lw.isel(time=time_index).transpose(
+            "latitude", "longitude", "level"
+        ).values
         baseline = (
             climatology.sel(month=months[time_index], hr=hours[time_index])
             .transpose("latitude", "longitude", "level")
@@ -141,43 +82,18 @@ def evaluate(
         update_metrics(*accumulators["climatology"], baseline, targets)
         update_metrics(
             *accumulators["climatology_masked"],
-            baseline,
+            mask_predictions(baseline, masked_targets),
             masked_targets,
         )
 
-        if staged_predictions is not None and not write_predictions:
-            predictions = staged_time_slice(
-                staged_predictions, time_index, nlat * nlon
-            ).reshape(nlat, nlon, nlevel)
-        else:
-            fluxes = (
-                staged_time_slice(staged_inputs, time_index, nlat * nlon)
-                if staged_inputs is not None
-                else checkpoint_inputs(dataset, checkpoint, time_index)
-            )
-            predictions = np.full((len(fluxes), nlevel), np.nan, dtype=np.float32)
-            valid_inputs = np.isfinite(fluxes).all(axis=1)
-            valid_indices = np.flatnonzero(valid_inputs)
-            for start in range(0, len(valid_indices), batch_size):
-                indices = valid_indices[start : start + batch_size]
-                normalized = (
-                    (fluxes[indices] - checkpoint["flux_mean"])
-                    / checkpoint["flux_std"]
-                ).astype(np.float32)
-                with torch.no_grad():
-                    output = model(torch.from_numpy(normalized).to(device))
-                predictions[indices] = output.squeeze(-1).cpu().numpy()
-            predictions = (
-                predictions * checkpoint["htr_std"] + checkpoint["htr_mean"]
-            ).reshape(nlat, nlon, nlevel)
-            if staged_predictions is not None:
-                start = time_index * nlat * nlon
-                staged_predictions[start : start + nlat * nlon] = predictions.reshape(
-                    -1, nlevel
-                )
-        update_metrics(*accumulators["fnn"], predictions, targets)
+        time_predictions = staged_time_slice(
+            predictions, time_index, nlat * nlon
+        ).reshape(nlat, nlon, nlevel)
+        update_metrics(*accumulators["fnn"], time_predictions, targets)
         update_metrics(
-            *accumulators["fnn_masked"], predictions, masked_targets
+            *accumulators["fnn_masked"],
+            mask_predictions(time_predictions, masked_targets),
+            masked_targets,
         )
 
     metrics = {
@@ -320,6 +236,7 @@ def save_metrics(
             "train_year": train_year,
             "test_year": test_year,
             "absolute_heating_rate_mask_threshold": 99.0,
+            "masked_predictions": 1,
         }
     )
     dataset.to_netcdf(path)
@@ -345,19 +262,21 @@ def main():
     args = Parser().parse_args()
     if args.train_year == args.test_year:
         raise ValueError("Training and testing years must differ")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint_name = args.checkpoint.stem
     results_dir = args.results_dir / checkpoint_name
     results_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = results_dir / "zonal_metrics.nc"
     output = results_dir / "zonal_metrics.png"
     prediction_paths = {
-        year: Path.home()
-        / "links"
-        / "scratch"
-        / f"{checkpoint_name}_{year}_predictions.npy"
+        year: prediction_path(args.checkpoint, year)
         for year in (args.train_year, args.test_year)
     }
+    cache_sources = [
+        args.checkpoint,
+        args.climatology,
+        *(args.data_dir / f"data_{year}.nc" for year in prediction_paths),
+        *prediction_paths.values(),
+    ]
     cache_complete = False
     if metrics_path.exists():
         with xr.open_dataset(metrics_path) as cached:
@@ -376,28 +295,18 @@ def main():
                     set(cached.split.values) == {"train", "test"},
                     cached.attrs.get("train_year") == args.train_year,
                     cached.attrs.get("test_year") == args.test_year,
-                    all(path.exists() for path in prediction_paths.values()),
+                    cached.attrs.get("masked_predictions") == 1,
+                    all(path.exists() for path in cache_sources),
+                    metrics_path.stat().st_mtime
+                    >= max(path.stat().st_mtime for path in cache_sources)
+                    if all(path.exists() for path in cache_sources)
+                    else False,
                 )
             )
 
     if cache_complete and not args.recompute:
         print(f"Loading {metrics_path}")
     else:
-        checkpoint = torch.load(
-            args.checkpoint, map_location=device, weights_only=False
-        )
-        model = make_model(checkpoint).to(device)
-        model.load_state_dict(checkpoint["model_state"])
-        model.eval()
-
-        staged = load_data(
-            args.data_dir,
-            args.train_year,
-            args.test_year,
-            checkpoint.get("input_variable", "toa_flux_lw"),
-            checkpoint.get("excluded_band"),
-        )
-
         split_metrics = {}
         with xr.open_dataarray(args.climatology) as climatology:
             if (
@@ -418,48 +327,15 @@ def main():
                         longitude=data.longitude,
                         level=data.level,
                     ).load()
-                    prediction_shape = (
-                        data.sizes["time"]
-                        * data.sizes["latitude"]
-                        * data.sizes["longitude"],
-                        data.sizes["level"],
+                    predictions = load_predictions(
+                        args.checkpoint, path, prediction_shape(data)
                     )
-                    prediction_path = prediction_paths[year]
-                    prediction_path.parent.mkdir(parents=True, exist_ok=True)
-                    predictions = cached_predictions(
-                        prediction_path, prediction_shape, (args.checkpoint, path)
-                    )
-                    write_predictions = predictions is None
-                    temporary_prediction_path = None
-                    if write_predictions:
-                        temporary_prediction_path = prediction_path.with_name(
-                            f".{prediction_path.name}.{os.getpid()}.tmp.npy"
-                        )
-                        predictions = np.lib.format.open_memmap(
-                            temporary_prediction_path,
-                            mode="w+",
-                            dtype=np.float32,
-                            shape=prediction_shape,
-                        )
                     metrics = evaluate(
                         data,
                         aligned_climatology,
-                        model,
-                        checkpoint,
-                        args.batch_size,
-                        device,
-                        staged[0 if split == "train" else 2],
-                        staged[1 if split == "train" else 3],
                         predictions,
-                        write_predictions,
                     )
-                    if write_predictions:
-                        predictions.flush()
-                        del predictions
-                        os.replace(temporary_prediction_path, prediction_path)
-                        print(f"Saved {prediction_path}")
-                    else:
-                        print(f"Loading {prediction_path}")
+                    print(f"Loading {prediction_paths[year]}")
                     split_metrics[split] = metrics
                     if split == "test":
                         latitude = data.latitude.values

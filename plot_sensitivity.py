@@ -10,7 +10,7 @@ import torch
 import xarray as xr
 from matplotlib.colors import TwoSlopeNorm
 
-from plot_zonal_metrics import make_model
+from models import model_from_checkpoint
 
 
 BAND_EDGES = np.array(
@@ -130,7 +130,7 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    model = make_model(checkpoint).to(device)
+    model = model_from_checkpoint(checkpoint).to(device)
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
     inputs, levels, latitude, longitude = load_input(

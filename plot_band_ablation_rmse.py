@@ -1,16 +1,14 @@
-# python plot_band_ablation_rmse.py --device cuda
+# python plot_band_ablation_rmse.py
 
 from pathlib import Path
-from typing import Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
 import xarray as xr
 from tap import Tap
 from tqdm import tqdm
 
-from models import FNN
+from evaluate_model import load_predictions, prediction_shape
 
 RRTMG_LW_BAND_EDGES = np.array(
     [
@@ -51,43 +49,14 @@ class Parser(Tap):
     baseline_checkpoint: Path = Path("checkpoints/fnn_128x128_best.pt")
     data_dir: Path = Path("data/preprocessed")
     test_year: int = 2014
-    batch_size: int = 8192
-    device: Literal["cpu", "cuda"] = "cuda"
     output: Path = Path("band_ablation_rmse.png")
 
 
-def load_model(path: Path, excluded_band: int | None, device: str):
-    if not path.exists():
-        raise FileNotFoundError(path)
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    if checkpoint["model_name"] != "fnn":
-        raise ValueError(f"Expected an FNN checkpoint, got {checkpoint['model_name']!r}")
-    if checkpoint.get("input_variable", "toa_flux_lw") != "toa_flux_lw":
-        raise ValueError(f"{path} was not trained on band fluxes")
-    if checkpoint.get("excluded_band") != excluded_band:
-        raise ValueError(
-            f"{path} excludes {checkpoint.get('excluded_band')!r}, "
-            f"expected {excluded_band!r}"
-        )
-
-    model = FNN(
-        checkpoint["num_bands"],
-        [*checkpoint.get("hidden_layers", [128, 128]), checkpoint["num_levels"]],
-    ).to(device)
-    model.load_state_dict(checkpoint["model_state"])
-    model.eval()
-    normalization = {
-        name: torch.as_tensor(checkpoint[name], device=device)
-        for name in ("flux_mean", "flux_std", "htr_mean", "htr_std")
-    }
-    return model, normalization
-
-
 def accumulate(squared_error, count, row, predictions, targets):
-    valid = torch.isfinite(targets)
-    errors = torch.where(valid, predictions - targets, 0)
-    squared_error[row] += errors.square().sum(dim=0, dtype=torch.float64)
-    count[row] += valid.sum(dim=0)
+    valid = np.isfinite(predictions) & np.isfinite(targets)
+    errors = np.where(valid, predictions - targets, 0)
+    squared_error[row] += np.sum(errors**2, axis=0, dtype=np.float64)
+    count[row] += valid.sum(axis=0)
 
 
 def extreme_profiles(targets, threshold=99):
@@ -101,9 +70,6 @@ def extreme_profiles(targets, threshold=99):
 
 def main():
     args = Parser().parse_args()
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available")
-
     suffix = "_best.pt"
     if not args.baseline_checkpoint.name.endswith(suffix):
         raise ValueError("--baseline_checkpoint must end in _best.pt")
@@ -114,74 +80,46 @@ def main():
         )
         for band in range(1, 17)
     ]
-    loaded = [
-        load_model(path, None if index == 0 else index, args.device)
-        for index, path in enumerate(checkpoint_paths)
-    ]
-
     data_path = args.data_dir / f"data_{args.test_year}.nc"
     if not data_path.exists():
         raise FileNotFoundError(data_path)
     with xr.open_dataset(data_path) as dataset:
         levels = dataset.level.values
-        squared_error = torch.zeros(
-            (17, len(levels)), dtype=torch.float64, device=args.device
-        )
-        count = torch.zeros(
-            (17, len(levels)), dtype=torch.int64, device=args.device
-        )
+        shape = prediction_shape(dataset)
+        predictions = [
+            load_predictions(checkpoint, data_path, shape)
+            for checkpoint in checkpoint_paths
+        ]
+        squared_error = np.zeros((17, len(levels)), dtype=np.float64)
+        count = np.zeros((17, len(levels)), dtype=np.int64)
         nlon = dataset.sizes["longitude"]
         samples_per_time = dataset.sizes["latitude"] * nlon
-        total_samples = dataset.sizes["time"] * samples_per_time
         extreme_records = []
 
-        with torch.no_grad(), tqdm(
-            total=total_samples, desc=f"validate {args.test_year}", unit="sample"
-        ) as progress:
-            for time_index in range(dataset.sizes["time"]):
-                fluxes = dataset.toa_flux_lw.isel(time=time_index).transpose(
-                    "latitude", "longitude", "band"
-                ).values.reshape(-1, dataset.sizes["band"])
-                targets = dataset.htr_lw.isel(time=time_index).transpose(
-                    "latitude", "longitude", "level"
-                ).values.reshape(-1, len(levels))
-                extreme_indices, extreme_maxima = extreme_profiles(targets)
-                extreme_records.extend(
-                    (time_index, index, maximum)
-                    for index, maximum in zip(extreme_indices, extreme_maxima)
+        for time_index in tqdm(
+            range(dataset.sizes["time"]), desc=f"validate {args.test_year}"
+        ):
+            targets = dataset.htr_lw.isel(time=time_index).transpose(
+                "latitude", "longitude", "level"
+            ).values.reshape(-1, len(levels))
+            extreme_indices, extreme_maxima = extreme_profiles(targets)
+            extreme_records.extend(
+                (time_index, index, maximum)
+                for index, maximum in zip(extreme_indices, extreme_maxima)
+            )
+
+            start = time_index * samples_per_time
+            end = start + samples_per_time
+            for row, output in enumerate(predictions):
+                accumulate(
+                    squared_error,
+                    count,
+                    row,
+                    np.asarray(output[start:end]),
+                    targets,
                 )
 
-                for start in range(0, samples_per_time, args.batch_size):
-                    end = start + args.batch_size
-                    batch_fluxes = torch.as_tensor(
-                        fluxes[start:end], dtype=torch.float32, device=args.device
-                    )
-                    batch_targets = torch.as_tensor(
-                        targets[start:end], dtype=torch.float32, device=args.device
-                    )
-                    for row, (model, normalization) in enumerate(loaded):
-                        model_fluxes = (
-                            batch_fluxes
-                            if row == 0
-                            else torch.cat(
-                                (batch_fluxes[:, : row - 1], batch_fluxes[:, row:]),
-                                dim=1,
-                            )
-                        )
-                        normalized = (
-                            model_fluxes - normalization["flux_mean"]
-                        ) / normalization["flux_std"]
-                        predictions = model(normalized)
-                        predictions = (
-                            predictions * normalization["htr_std"]
-                            + normalization["htr_mean"]
-                        )
-                        accumulate(
-                            squared_error, count, row, predictions, batch_targets
-                        )
-                    progress.update(len(batch_fluxes))
-
-    rmse = torch.sqrt(squared_error / count).cpu().numpy()
+    rmse = np.sqrt(squared_error / count)
     increase = rmse[1:] - rmse[0]
     extreme_time = np.array([record[0] for record in extreme_records], dtype=int)
     extreme_flat = np.array([record[1] for record in extreme_records], dtype=int)
