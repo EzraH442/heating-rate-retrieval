@@ -1,3 +1,6 @@
 RRTMG_SW
 data
 __pycache__
+checkpoints
+*.png
+*.nc

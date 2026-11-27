@@ -25,3 +25,4 @@ def test_combines_completed_timestamps_in_order(tmp_path):
         assert output.variables["time"][:].tolist() == [0, 1, 2]
         assert np.isnan(output.variables["htr_lw"]._FillValue)
         assert output.variables["htr_lw"][:, 0].tolist() == [10, 20, 30]
+        assert output.variables["htr_lw"].chunking() == [1, 2]
