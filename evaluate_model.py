@@ -47,10 +47,16 @@ def cached_predictions(path, shape, sources):
     if (
         predictions.shape != shape
         or predictions.dtype != np.float32
-        or path.stat().st_mtime < max(source.stat().st_mtime for source in sources)
+        or path.stat().st_mtime_ns
+        <= max(source.stat().st_mtime_ns for source in sources)
     ):
         return None
     return predictions
+
+
+def mark_current(path, sources):
+    timestamp = max(source.stat().st_mtime_ns for source in sources) + 1_000_000_000
+    os.utime(path, ns=(timestamp, timestamp))
 
 
 def load_predictions(checkpoint, data_path, shape):
@@ -91,6 +97,7 @@ def load_targets(data_path, shape):
     targets.flush()
     del targets
     os.replace(temporary, path)
+    mark_current(path, (data_path,))
     return np.load(path, mmap_mode="r")
 
 
@@ -166,6 +173,7 @@ def main():
         evaluate_year(
             model, checkpoint, inputs, shape, args.batch_size, device, output
         )
+        mark_current(output, (args.checkpoint, data_path))
         print(f"Saved {output}")
 
 

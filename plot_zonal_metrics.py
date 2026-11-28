@@ -14,6 +14,7 @@ from evaluate_model import (
     cached_predictions,
     load_predictions,
     load_targets,
+    mark_current,
     prediction_path,
     prediction_shape,
 )
@@ -99,6 +100,7 @@ def load_climatology_predictions(climatology, dataset, climatology_path, data_pa
     predictions.flush()
     del predictions
     os.replace(temporary, path)
+    mark_current(path, (climatology_path, data_path))
     return np.load(path, mmap_mode="r")
 
 

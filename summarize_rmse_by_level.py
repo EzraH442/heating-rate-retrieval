@@ -17,16 +17,26 @@ class Parser(Tap):
     output: Path = Path("rmse_by_level.png")
 
 
-def test_rmse_by_level(path):
+def test_metrics_by_level(path, model):
     with xr.open_dataset(path) as dataset:
-        rmse = dataset.fnn_rmse.sel(split="test")
-        return np.sqrt((rmse**2).mean("latitude", skipna=True)).load()
+        rmse = dataset[f"{model}_masked_rmse"].sel(split="test")
+        mbe = dataset[f"{model}_masked_mbe"].sel(split="test")
+        return (
+            np.sqrt((rmse**2).mean("latitude", skipna=True)).load(),
+            mbe.mean("latitude", skipna=True).load(),
+        )
 
 
 def load_summary(paths):
-    profiles = [test_rmse_by_level(path) for path in paths.values()]
-    profiles = xr.align(*profiles, join="exact")
-    return xr.Dataset(dict(zip(paths, profiles)))
+    metrics = [test_metrics_by_level(next(iter(paths.values())), "climatology")]
+    metrics.extend(test_metrics_by_level(path, "fnn") for path in paths.values())
+    profiles = xr.align(*(profile for pair in metrics for profile in pair), join="exact")
+    names = [
+        f"{name}_{metric}"
+        for name in ("climatology", *paths)
+        for metric in ("rmse", "mbe")
+    ]
+    return xr.Dataset(dict(zip(names, profiles)))
 
 
 def main():
@@ -54,19 +64,26 @@ def main():
     summary.to_dataframe().to_csv(csv_path)
 
     labels = {
+        "climatology": "Climatology",
         "fnn_band": "FNN (bands)",
         "fnn_gpoint": "FNN (g-points)",
         "transformer_band": "Transformer (bands)",
         "transformer_gpoint": "Transformer (g-points)",
     }
-    figure, axis = plt.subplots(figsize=(7, 8), constrained_layout=True)
-    for name, profile in summary.data_vars.items():
-        axis.plot(profile, summary.level, label=labels[name])
-    axis.set(xlabel="Test RMSE (°C/day)", ylabel="Pressure (hPa)")
-    axis.set_yscale("log")
-    axis.set_ylim(1000, 1)
-    axis.grid(alpha=0.3)
-    axis.legend()
+    figure, axes = plt.subplots(
+        1, 2, figsize=(12, 8), sharey=True, constrained_layout=True
+    )
+    for name, label in labels.items():
+        axes[0].plot(summary[f"{name}_rmse"], summary.level, label=label)
+        axes[1].plot(summary[f"{name}_mbe"], summary.level, label=label)
+    axes[0].set(xlabel="Test RMSE (°C/day)", ylabel="Pressure (hPa)")
+    axes[1].set(xlabel="Test MBE (°C/day)")
+    axes[1].axvline(0, color="0.5", linewidth=0.8)
+    axes[0].set_yscale("log")
+    axes[0].set_ylim(1000, 1)
+    for axis in axes:
+        axis.grid(alpha=0.3)
+        axis.legend()
     figure.savefig(args.output, dpi=200)
     plt.close(figure)
     print(csv_path)

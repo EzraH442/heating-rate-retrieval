@@ -131,10 +131,10 @@ def load_data(
             target_path = staging_dir / f"{year}_htr_lw.npy"
             expected_input_shape = (total_samples, input_size)
             expected_target_shape = (total_samples, level_size)
-            source_mtime = max(path.stat().st_mtime for path in paths)
+            source_mtime = max(path.stat().st_mtime_ns for path in paths)
 
             def current(path, shape):
-                if not path.exists() or path.stat().st_mtime < source_mtime:
+                if not path.exists() or path.stat().st_mtime_ns <= source_mtime:
                     return None
                 values = np.load(path, mmap_mode="r+")
                 return values if values.shape == shape and values.dtype == np.float32 else None
@@ -202,11 +202,15 @@ def load_data(
                 del inputs
                 input_path.with_suffix(".stats.npz").unlink(missing_ok=True)
                 os.replace(temporary_input, input_path)
+                timestamp = source_mtime + 1_000_000_000
+                os.utime(input_path, ns=(timestamp, timestamp))
             if targets is not None:
                 targets.flush()
                 del targets
                 target_path.with_suffix(".stats.npz").unlink(missing_ok=True)
                 os.replace(temporary_target, target_path)
+                timestamp = source_mtime + 1_000_000_000
+                os.utime(target_path, ns=(timestamp, timestamp))
             return (
                 np.load(input_path, mmap_mode="r+"),
                 np.load(target_path, mmap_mode="r+"),
