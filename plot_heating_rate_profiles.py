@@ -16,6 +16,13 @@ CLIMATOLOGY = Path("checkpoints/climatology.nc")
 ERA5_DIR = Path("data/era5_6hr_2.5")
 
 
+def default_output(checkpoint, timestamp, latitude, longitude):
+    timestamp = str(timestamp).replace(":", "")
+    return Path("results/heating_rate_profiles") / (
+        f"{checkpoint.stem}_{timestamp}_lat{latitude:+.2f}_lon{longitude:+.2f}.png"
+    )
+
+
 def load_era5_temperatures(era5_dir, latitude, longitude, timestamp):
     timestamp = np.datetime64(timestamp)
     year_month = np.datetime_as_string(timestamp, unit="M")
@@ -150,8 +157,8 @@ def main():
     )
     axis.legend(handles + temperature_handles, labels + temperature_labels)
 
-    output = args.output or Path(
-        f"heating_rate_profile_{args.checkpoint.stem}_{args.time.replace(':', '')}.png"
+    output = args.output or default_output(
+        args.checkpoint, args.time, latitude, longitude
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=200)
