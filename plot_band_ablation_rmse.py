@@ -8,7 +8,7 @@ import xarray as xr
 from tap import Tap
 from tqdm import tqdm
 
-from evaluate_model import load_predictions, prediction_shape
+from evaluate_model import load_predictions, load_targets, prediction_shape
 
 RRTMG_LW_BAND_EDGES = np.array(
     [
@@ -90,6 +90,7 @@ def main():
             load_predictions(checkpoint, data_path, shape)
             for checkpoint in checkpoint_paths
         ]
+        staged_targets = load_targets(data_path, shape)
         squared_error = np.zeros((17, len(levels)), dtype=np.float64)
         count = np.zeros((17, len(levels)), dtype=np.int64)
         nlon = dataset.sizes["longitude"]
@@ -99,17 +100,15 @@ def main():
         for time_index in tqdm(
             range(dataset.sizes["time"]), desc=f"validate {args.test_year}"
         ):
-            targets = dataset.htr_lw.isel(time=time_index).transpose(
-                "latitude", "longitude", "level"
-            ).values.reshape(-1, len(levels))
+            start = time_index * samples_per_time
+            end = start + samples_per_time
+            targets = np.asarray(staged_targets[start:end])
             extreme_indices, extreme_maxima = extreme_profiles(targets)
             extreme_records.extend(
                 (time_index, index, maximum)
                 for index, maximum in zip(extreme_indices, extreme_maxima)
             )
 
-            start = time_index * samples_per_time
-            end = start + samples_per_time
             for row, output in enumerate(predictions):
                 accumulate(
                     squared_error,
