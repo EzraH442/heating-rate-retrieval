@@ -128,55 +128,85 @@ def load_data(
             if excluded_band is not None:
                 key += f"_without_band_{excluded_band}"
             input_path = staging_dir / f"{year}_{key}.npy"
-            target_path = staging_dir / f"{year}_{key}_htr_lw.npy"
+            target_path = staging_dir / f"{year}_htr_lw.npy"
             expected_input_shape = (total_samples, input_size)
             expected_target_shape = (total_samples, level_size)
-            if input_path.exists() and target_path.exists():
-                inputs = np.load(input_path, mmap_mode="r+")
-                targets = np.load(target_path, mmap_mode="r+")
-                cache_is_current = min(
-                    input_path.stat().st_mtime, target_path.stat().st_mtime
-                ) >= max(path.stat().st_mtime for path in paths)
-                if (
-                    inputs.shape == expected_input_shape
-                    and targets.shape == expected_target_shape
-                    and cache_is_current
-                ):
-                    return inputs, targets
+            source_mtime = max(path.stat().st_mtime for path in paths)
 
-            temporary_input = input_path.with_suffix(".tmp.npy")
-            temporary_target = target_path.with_suffix(".tmp.npy")
-            inputs = np.lib.format.open_memmap(
-                temporary_input, mode="w+", dtype=np.float32, shape=expected_input_shape
+            def current(path, shape):
+                if not path.exists() or path.stat().st_mtime < source_mtime:
+                    return None
+                values = np.load(path, mmap_mode="r+")
+                return values if values.shape == shape and values.dtype == np.float32 else None
+
+            cached_inputs = current(input_path, expected_input_shape)
+            cached_targets = current(target_path, expected_target_shape)
+            if cached_inputs is not None and cached_targets is not None:
+                return cached_inputs, cached_targets
+
+            temporary_input = input_path.with_name(
+                f".{input_path.name}.{os.getpid()}.tmp.npy"
             )
-            targets = np.lib.format.open_memmap(
-                temporary_target, mode="w+", dtype=np.float32, shape=expected_target_shape
+            temporary_target = target_path.with_name(
+                f".{target_path.name}.{os.getpid()}.tmp.npy"
+            )
+            inputs = (
+                np.lib.format.open_memmap(
+                    temporary_input,
+                    mode="w+",
+                    dtype=np.float32,
+                    shape=expected_input_shape,
+                )
+                if cached_inputs is None
+                else None
+            )
+            targets = (
+                np.lib.format.open_memmap(
+                    temporary_target,
+                    mode="w+",
+                    dtype=np.float32,
+                    shape=expected_target_shape,
+                )
+                if cached_targets is None
+                else None
             )
             position = 0
             with tqdm(total=total_samples, desc=f"stage {year}", unit="sample") as progress:
                 for path in paths:
                     with xr.open_dataset(path) as dataset:
-                        source_inputs = select_inputs(dataset)
+                        source_inputs = select_inputs(dataset) if inputs is not None else None
                         for time_index in range(0, dataset.sizes["time"], 16):
                             time_slice = slice(time_index, time_index + 16)
-                            x = source_inputs.isel(time=time_slice).transpose(
-                                "time", "latitude", "longitude", input_dimension
-                            ).values.reshape(-1, input_size)
-                            y = dataset.htr_lw.isel(time=time_slice).transpose(
-                                "time", "latitude", "longitude", "level"
-                            ).values.reshape(-1, level_size)
-                            end = position + len(x)
-                            inputs[position:end] = x
-                            targets[position:end] = y
+                            batch_size = (
+                                min(16, dataset.sizes["time"] - time_index)
+                                * dataset.sizes["latitude"]
+                                * dataset.sizes["longitude"]
+                            )
+                            end = position + batch_size
+                            if inputs is not None:
+                                inputs[position:end] = source_inputs.isel(
+                                    time=time_slice
+                                ).transpose(
+                                    "time", "latitude", "longitude", input_dimension
+                                ).values.reshape(-1, input_size)
+                            if targets is not None:
+                                targets[position:end] = dataset.htr_lw.isel(
+                                    time=time_slice
+                                ).transpose(
+                                    "time", "latitude", "longitude", "level"
+                                ).values.reshape(-1, level_size)
                             position = end
-                            progress.update(len(x))
-            inputs.flush()
-            targets.flush()
-            del inputs, targets
-            input_path.with_suffix(".stats.npz").unlink(missing_ok=True)
-            target_path.with_suffix(".stats.npz").unlink(missing_ok=True)
-            os.replace(temporary_input, input_path)
-            os.replace(temporary_target, target_path)
+                            progress.update(batch_size)
+            if inputs is not None:
+                inputs.flush()
+                del inputs
+                input_path.with_suffix(".stats.npz").unlink(missing_ok=True)
+                os.replace(temporary_input, input_path)
+            if targets is not None:
+                targets.flush()
+                del targets
+                target_path.with_suffix(".stats.npz").unlink(missing_ok=True)
+                os.replace(temporary_target, target_path)
             return (
                 np.load(input_path, mmap_mode="r+"),
                 np.load(target_path, mmap_mode="r+"),

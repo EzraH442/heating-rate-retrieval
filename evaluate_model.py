@@ -126,6 +126,23 @@ def main():
     args = Parser().parse_args()
     if args.train_year == args.test_year:
         raise ValueError("Training and testing years must differ")
+    years = (args.train_year, args.test_year)
+    data_paths = {year: args.data_dir / f"data_{year}.nc" for year in years}
+    shapes = {}
+    pending = []
+    for year, data_path in data_paths.items():
+        with xr.open_dataset(data_path) as dataset:
+            shapes[year] = prediction_shape(dataset)
+        output = prediction_path(args.checkpoint, year)
+        if not args.recompute and cached_predictions(
+            output, shapes[year], (args.checkpoint, data_path)
+        ) is not None:
+            print(f"Loading {output}")
+        else:
+            pending.append(year)
+    if not pending:
+        return
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model = model_from_checkpoint(checkpoint).to(device)
@@ -139,17 +156,13 @@ def main():
         checkpoint.get("excluded_band"),
     )
 
-    for year, inputs in ((args.train_year, staged[0]), (args.test_year, staged[2])):
-        data_path = args.data_dir / f"data_{year}.nc"
-        with xr.open_dataset(data_path) as dataset:
-            shape = prediction_shape(dataset)
+    staged_inputs = {args.train_year: staged[0], args.test_year: staged[2]}
+    for year in pending:
+        inputs = staged_inputs[year]
+        data_path = data_paths[year]
+        shape = shapes[year]
         output = prediction_path(args.checkpoint, year)
         output.parent.mkdir(parents=True, exist_ok=True)
-        if not args.recompute and cached_predictions(
-            output, shape, (args.checkpoint, data_path)
-        ) is not None:
-            print(f"Loading {output}")
-            continue
         evaluate_year(
             model, checkpoint, inputs, shape, args.batch_size, device, output
         )

@@ -43,7 +43,8 @@ def mask_extreme_heating_rates(targets):
 
 
 def mask_predictions(predictions, masked_targets):
-    return np.where(np.isfinite(masked_targets), predictions, np.nan)
+    valid = np.isfinite(masked_targets) & (np.abs(predictions) <= 99)
+    return np.where(valid, predictions, np.nan)
 
 
 def finish_metrics(total, squared, count):
@@ -280,7 +281,7 @@ def save_metrics(
             "train_year": train_year,
             "test_year": test_year,
             "absolute_heating_rate_mask_threshold": 99.0,
-            "masked_predictions": 1,
+            "masked_predictions": 2,
         }
     )
     dataset.to_netcdf(path)
@@ -339,7 +340,7 @@ def main():
                     set(cached.split.values) == {"train", "test"},
                     cached.attrs.get("train_year") == args.train_year,
                     cached.attrs.get("test_year") == args.test_year,
-                    cached.attrs.get("masked_predictions") == 1,
+                    cached.attrs.get("masked_predictions") == 2,
                     all(path.exists() for path in cache_sources),
                     metrics_path.stat().st_mtime
                     >= max(path.stat().st_mtime for path in cache_sources)
