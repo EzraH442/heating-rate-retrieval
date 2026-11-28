@@ -63,6 +63,37 @@ def load_predictions(checkpoint, data_path, shape):
     return predictions
 
 
+def load_targets(data_path, shape):
+    scratch = Path.home() / "links" / "scratch"
+    year = data_path.stem.removeprefix("data_")
+    paths = [scratch / f"{year}_htr_lw.npy", *scratch.glob(f"{year}_*_htr_lw.npy")]
+    for path in paths:
+        targets = cached_predictions(path, shape, (data_path,))
+        if targets is not None:
+            return targets
+
+    path = paths[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp.npy")
+    targets = np.lib.format.open_memmap(
+        temporary, mode="w+", dtype=np.float32, shape=shape
+    )
+    position = 0
+    with xr.open_dataset(data_path) as dataset:
+        for start in tqdm(
+            range(0, dataset.sizes["time"], 16), desc=f"stage {year} targets"
+        ):
+            values = dataset.htr_lw.isel(time=slice(start, start + 16)).transpose(
+                "time", "latitude", "longitude", "level"
+            ).values.reshape(-1, shape[1])
+            targets[position : position + len(values)] = values
+            position += len(values)
+    targets.flush()
+    del targets
+    os.replace(temporary, path)
+    return np.load(path, mmap_mode="r")
+
+
 def evaluate_year(model, checkpoint, inputs, shape, batch_size, device, output):
     temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp.npy")
     predictions = np.lib.format.open_memmap(

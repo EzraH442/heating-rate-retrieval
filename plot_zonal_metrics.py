@@ -1,5 +1,6 @@
 # python plot_zonal_metrics.py --checkpoint checkpoints/fnn_128x128_best.pt
 
+import os
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -9,7 +10,13 @@ from matplotlib.colors import ListedColormap, Normalize, TwoSlopeNorm
 from tap import Tap
 from tqdm import tqdm
 
-from evaluate_model import load_predictions, prediction_path, prediction_shape
+from evaluate_model import (
+    cached_predictions,
+    load_predictions,
+    load_targets,
+    prediction_path,
+    prediction_shape,
+)
 
 
 class Parser(Tap):
@@ -54,10 +61,51 @@ def staged_time_slice(values, time_index, samples_per_time):
     return np.asarray(values[start : start + samples_per_time])
 
 
+def load_climatology_predictions(climatology, dataset, climatology_path, data_path):
+    shape = prediction_shape(dataset)
+    path = (
+        Path.home()
+        / "links"
+        / "scratch"
+        / f"{climatology_path.stem}_{data_path.stem.removeprefix('data_')}_predictions.npy"
+    )
+    predictions = cached_predictions(path, shape, (climatology_path, data_path))
+    if predictions is not None:
+        return predictions
+
+    lookup = climatology.transpose(
+        "month", "hr", "latitude", "longitude", "level"
+    ).values
+    months = climatology.indexes["month"].get_indexer(dataset.time.dt.month.values)
+    hours = climatology.indexes["hr"].get_indexer(dataset.time.dt.hour.values)
+    if np.any(months < 0) or np.any(hours < 0):
+        raise ValueError("Climatology does not cover every data month and hour")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp.npy")
+    predictions = np.lib.format.open_memmap(
+        temporary, mode="w+", dtype=np.float32, shape=shape
+    )
+    samples_per_time = dataset.sizes["latitude"] * dataset.sizes["longitude"]
+    for time_index in tqdm(
+        range(0, dataset.sizes["time"], 16), desc="stage climatology"
+    ):
+        end_time = min(time_index + 16, dataset.sizes["time"])
+        start = time_index * samples_per_time
+        end = end_time * samples_per_time
+        predictions[start:end] = lookup[
+            months[time_index:end_time], hours[time_index:end_time]
+        ].reshape(-1, shape[1])
+    predictions.flush()
+    del predictions
+    os.replace(temporary, path)
+    return np.load(path, mmap_mode="r")
+
+
 def evaluate(
     dataset,
-    climatology,
+    climatology_predictions,
     predictions,
+    targets,
 ):
     nlat = dataset.sizes["latitude"]
     nlon = dataset.sizes["longitude"]
@@ -67,19 +115,15 @@ def evaluate(
         name: [np.zeros(shape, dtype=np.float64) for _ in range(3)]
         for name in ("climatology", "fnn", "climatology_masked", "fnn_masked")
     }
-    months = dataset.time.dt.month.values
-    hours = dataset.time.dt.hour.values
     for time_index in tqdm(range(dataset.sizes["time"]), desc="Evaluating"):
-        targets = dataset.htr_lw.isel(time=time_index).transpose(
-            "latitude", "longitude", "level"
-        ).values
-        baseline = (
-            climatology.sel(month=months[time_index], hr=hours[time_index])
-            .transpose("latitude", "longitude", "level")
-            .values
+        time_targets = staged_time_slice(targets, time_index, nlat * nlon).reshape(
+            nlat, nlon, nlevel
         )
-        masked_targets = mask_extreme_heating_rates(targets)
-        update_metrics(*accumulators["climatology"], baseline, targets)
+        baseline = staged_time_slice(
+            climatology_predictions, time_index, nlat * nlon
+        ).reshape(nlat, nlon, nlevel)
+        masked_targets = mask_extreme_heating_rates(time_targets)
+        update_metrics(*accumulators["climatology"], baseline, time_targets)
         update_metrics(
             *accumulators["climatology_masked"],
             mask_predictions(baseline, masked_targets),
@@ -89,7 +133,7 @@ def evaluate(
         time_predictions = staged_time_slice(
             predictions, time_index, nlat * nlon
         ).reshape(nlat, nlon, nlevel)
-        update_metrics(*accumulators["fnn"], time_predictions, targets)
+        update_metrics(*accumulators["fnn"], time_predictions, time_targets)
         update_metrics(
             *accumulators["fnn_masked"],
             mask_predictions(time_predictions, masked_targets),
@@ -330,10 +374,15 @@ def main():
                     predictions = load_predictions(
                         args.checkpoint, path, prediction_shape(data)
                     )
+                    targets = load_targets(path, prediction_shape(data))
+                    climatology_predictions = load_climatology_predictions(
+                        aligned_climatology, data, args.climatology, path
+                    )
                     metrics = evaluate(
                         data,
-                        aligned_climatology,
+                        climatology_predictions,
                         predictions,
+                        targets,
                     )
                     print(f"Loading {prediction_paths[year]}")
                     split_metrics[split] = metrics
