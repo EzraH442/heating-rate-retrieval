@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import xarray as xr
-from matplotlib.colors import TwoSlopeNorm
+from matplotlib.colors import BoundaryNorm
 
 from models import model_from_checkpoint
 
@@ -37,6 +37,12 @@ BAND_EDGES = np.array(
 GPOINTS_PER_BAND = np.array(
     [10, 12, 16, 14, 16, 8, 12, 8, 12, 6, 8, 8, 4, 2, 2, 2]
 )
+SENSITIVITY_LEVELS = np.array(
+    [0, 0.5, 1, 2, 4, 6, 8, 10, 20, 40, 60, 80, 100, 400]
+) * 1e-1
+SENSITIVITY_BOUNDARIES = np.r_[
+    -SENSITIVITY_LEVELS[:0:-1], SENSITIVITY_LEVELS
+]
 
 
 def coordinate_edges(centers):
@@ -116,6 +122,13 @@ def model_sensitivity(model, checkpoint, inputs, device):
     return torch.autograd.functional.jacobian(predict, inputs).detach().cpu().numpy()
 
 
+def default_output(checkpoint, timestamp, latitude, longitude):
+    timestamp = str(timestamp).replace(":", "")
+    return Path("results/sensitivity") / (
+        f"{checkpoint.stem}_{timestamp}_lat{latitude:+.2f}_lon{longitude:+.2f}.png"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Plot model heating-rate sensitivity to TOA spectral fluxes."
@@ -125,7 +138,7 @@ def main():
     parser.add_argument("--longitude", type=float, required=True)
     parser.add_argument("--time", required=True)
     parser.add_argument("--data_dir", type=Path, default=Path("data/preprocessed"))
-    parser.add_argument("--output", type=Path, default=Path("sensitivity.png"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -151,14 +164,14 @@ def main():
         checkpoint.get("excluded_band"),
     )
 
-    limit = max(float(np.nanmax(np.abs(sensitivity))), np.finfo(float).eps)
     figure, axis = plt.subplots(figsize=(12, 8), constrained_layout=True)
+    cmap = plt.get_cmap("RdBu_r")
     image = axis.pcolormesh(
         edges,
         coordinate_edges(levels),
         sensitivity,
-        cmap="RdBu_r",
-        norm=TwoSlopeNorm(vmin=-limit, vcenter=0, vmax=limit),
+        cmap=cmap,
+        norm=BoundaryNorm(SENSITIVITY_BOUNDARIES, cmap.N, extend="both"),
         shading="flat",
     )
     axis.set(xlabel="Wavenumber (cm⁻¹)", ylabel="Pressure level (hPa)")
@@ -168,11 +181,20 @@ def main():
     )
     axis.set_yscale("log")
     axis.set_ylim(np.max(levels), np.min(levels))
-    figure.colorbar(image, ax=axis, label="∂ heating rate / ∂ TOA flux")
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(args.output, dpi=200)
+    figure.colorbar(
+        image,
+        ax=axis,
+        label="∂ Htr / ∂ TOA flux",
+        ticks=SENSITIVITY_BOUNDARIES,
+        extend="both",
+    )
+    output = args.output or default_output(
+        args.checkpoint, args.time, latitude, longitude
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output, dpi=200)
     plt.close(figure)
-    print(args.output)
+    print(output)
 
 
 if __name__ == "__main__":
