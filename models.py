@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch import nn
 
@@ -19,7 +21,14 @@ class FNN(nn.Module):
 
 class TransformerModel(nn.Module):
     def __init__(
-        self, num_bands=16, d_model=64, n_heads=4, num_levels=37, n_transformer_layers=2
+        self,
+        num_bands=16,
+        d_model=64,
+        n_heads=4,
+        num_levels=37,
+        n_transformer_layers=2,
+        levels=None,
+        log_pressure_embeddings=False,
     ):
         super().__init__()
         self.num_levels = num_levels
@@ -27,7 +36,15 @@ class TransformerModel(nn.Module):
 
         self.flux_embed = nn.Embedding(num_bands, d_model)
         self.flux_value = nn.Linear(1, d_model)
-        self.level_embed = nn.Embedding(num_levels, d_model)
+        if log_pressure_embeddings and (
+            levels is None or len(levels) != num_levels
+        ):
+            raise ValueError("Pressure levels must match num_levels")
+        self.level_embed = (
+            LogPressureEmbedding(levels, d_model)
+            if log_pressure_embeddings
+            else nn.Embedding(num_levels, d_model)
+        )
 
         self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_cross = nn.LayerNorm(d_model)
@@ -79,8 +96,49 @@ class TransformerModel(nn.Module):
 
 
 class CrossAttentionModel(TransformerModel):
-    def __init__(self, num_bands=16, d_model=64, n_heads=4, num_levels=37):
-        super().__init__(num_bands, d_model, n_heads, num_levels, n_transformer_layers=0)
+    def __init__(
+        self,
+        num_bands=16,
+        d_model=64,
+        n_heads=4,
+        num_levels=37,
+        levels=None,
+        log_pressure_embeddings=False,
+    ):
+        super().__init__(
+            num_bands,
+            d_model,
+            n_heads,
+            num_levels,
+            n_transformer_layers=0,
+            levels=levels,
+            log_pressure_embeddings=log_pressure_embeddings,
+        )
+
+
+class LogPressureEmbedding(nn.Module):
+    def __init__(self, levels, d_model):
+        super().__init__()
+        levels = torch.as_tensor(levels, dtype=torch.float32)
+        if len(levels) == 0 or torch.any(levels <= 0):
+            raise ValueError("Pressure levels must be positive")
+        frequencies = torch.exp(
+            torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model)
+        )
+        angles = torch.log(levels).unsqueeze(1) * frequencies
+        embedding = torch.zeros(len(levels), d_model)
+        embedding[:, 0::2] = torch.sin(angles)
+        embedding[:, 1::2] = torch.cos(angles[:, : embedding[:, 1::2].shape[1]])
+        self.register_buffer("weight", embedding)
+
+    def forward(self, indices):
+        return self.weight[indices]
+
+
+class LogPressureTransformerModel(TransformerModel):
+    def __init__(self, num_bands, levels, d_model=64, n_heads=4):
+        super().__init__(num_bands, d_model, n_heads, len(levels))
+        self.level_embed = LogPressureEmbedding(levels, d_model)
 
 
 class ControlFNN(FNN):
@@ -116,10 +174,22 @@ def model_from_checkpoint(checkpoint):
         return TransformerModel(
             num_bands=checkpoint["num_bands"],
             num_levels=checkpoint["num_levels"],
+            levels=checkpoint.get("levels"),
+            log_pressure_embeddings=checkpoint.get(
+                "log_pressure_embeddings", False
+            ),
         )
     if checkpoint["model_name"] == "cross_attention":
         return CrossAttentionModel(
             num_bands=checkpoint["num_bands"],
             num_levels=checkpoint["num_levels"],
+            levels=checkpoint.get("levels"),
+            log_pressure_embeddings=checkpoint.get(
+                "log_pressure_embeddings", False
+            ),
+        )
+    if checkpoint["model_name"] == "log_pressure_transformer":
+        return LogPressureTransformerModel(
+            checkpoint["num_bands"], checkpoint["levels"]
         )
     raise ValueError(f"Unknown model {checkpoint['model_name']!r}")

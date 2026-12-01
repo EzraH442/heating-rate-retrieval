@@ -74,7 +74,11 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    if checkpoint["model_name"] not in {"transformer", "cross_attention"}:
+    if checkpoint["model_name"] not in {
+        "transformer",
+        "cross_attention",
+        "log_pressure_transformer",
+    }:
         raise ValueError("Attention maps require an attention-model checkpoint")
     model = model_from_checkpoint(checkpoint).to(device)
     model.load_state_dict(checkpoint["model_state"])

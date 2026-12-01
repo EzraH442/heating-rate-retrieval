@@ -2,7 +2,8 @@
 # python train.py --model fnn --epochs 1 --train_year 2013 --test_year 2014
 # python train.py --model transformer --epochs 1 --train_year 2013 --test_year 2014
 # python train.py --model control_fnn --epochs 1 --train_year 2013 --test_year 2014
-#
+# python train.py --model cross_attention --epochs 1 --train_year 2013 --test_year 2014
+
 # Train on g-points:
 # python train.py --model fnn --input_variable gpoints --epochs 100 --train_year 2013 --test_year 2014
 # python train.py --model transformer --input_variable gpoints --epochs 100 --train_year 2013 --test_year 2014
