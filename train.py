@@ -13,6 +13,8 @@
 # Train without bands centered above 2000 cm-1:
 # python train.py --model fnn --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
 # python train.py --model transformer --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
+# python train.py --model fnn --input_variable gpoints --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
+# python train.py --model transformer --input_variable gpoints --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
 
 import os
 from pathlib import Path
@@ -31,6 +33,25 @@ from models import ControlFNN, FNN, TransformerModel
 BAND_EDGES = np.array(
     [10, 350, 500, 630, 700, 820, 980, 1080, 1180, 1390, 1480, 1800, 2080, 2250, 2380, 2600, 3250]
 )
+GPOINTS_PER_BAND = np.array(
+    [10, 12, 16, 14, 16, 8, 12, 8, 12, 6, 8, 8, 4, 2, 2, 2]
+)
+
+
+def spectral_centers(input_variable):
+    if input_variable == "toa_flux_lw":
+        return (BAND_EDGES[:-1] + BAND_EDGES[1:]) / 2
+    return np.concatenate(
+        [
+            (edges[:-1] + edges[1:]) / 2
+            for edges in (
+                np.linspace(lower, upper, count + 1)
+                for lower, upper, count in zip(
+                    BAND_EDGES[:-1], BAND_EDGES[1:], GPOINTS_PER_BAND
+                )
+            )
+        ]
+    )
 
 
 class Parser(Tap):
@@ -92,25 +113,25 @@ def load_data(
 ):
     if train_year == test_year:
         raise ValueError("Training and testing years must differ")
-    if (excluded_band is not None or max_wavenumber is not None) and input_variable != "toa_flux_lw":
-        raise ValueError("Band masking only applies to band fluxes")
+    if excluded_band is not None and input_variable != "toa_flux_lw":
+        raise ValueError("--excluded_band only applies to band fluxes")
     if excluded_band is not None and max_wavenumber is not None:
         raise ValueError("Use either --excluded_band or --max_wavenumber, not both")
 
-    included_bands = None
+    included_indices = None
     if max_wavenumber is not None:
-        included_bands = np.flatnonzero(
-            (BAND_EDGES[:-1] + BAND_EDGES[1:]) / 2 <= max_wavenumber
+        included_indices = np.flatnonzero(
+            spectral_centers(input_variable) <= max_wavenumber
         )
-        if not len(included_bands):
-            raise ValueError("--max_wavenumber excludes every band")
+        if not len(included_indices):
+            raise ValueError("--max_wavenumber excludes every spectral input")
 
     input_dimension = "gpoint" if input_variable == "gpoints" else "band"
 
     def select_inputs(dataset):
         inputs = dataset[input_variable]
-        if included_bands is not None:
-            inputs = inputs.isel(band=included_bands)
+        if included_indices is not None:
+            inputs = inputs.isel({input_dimension: included_indices})
         elif excluded_band is not None:
             if not 1 <= excluded_band <= dataset.sizes["band"]:
                 raise ValueError(
@@ -438,10 +459,9 @@ def main():
             "input_variable": args.input_variable,
             "excluded_band": args.excluded_band,
             "max_wavenumber": args.max_wavenumber,
-            "included_bands": (
+            "included_indices": (
                 np.flatnonzero(
-                    (BAND_EDGES[:-1] + BAND_EDGES[1:]) / 2
-                    <= args.max_wavenumber
+                    spectral_centers(args.input_variable) <= args.max_wavenumber
                 ).tolist()
                 if args.max_wavenumber is not None
                 else None

@@ -110,7 +110,7 @@ def evaluate_year(
     device,
     output,
     excluded_band=None,
-    included_bands=None,
+    included_indices=None,
 ):
     temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp.npy")
     predictions = np.lib.format.open_memmap(
@@ -124,8 +124,8 @@ def evaluate_year(
         for start in tqdm(range(0, len(inputs), batch_size), desc=output.stem):
             end = min(start + batch_size, len(inputs))
             batch = np.asarray(inputs[start:end])
-            if included_bands is not None:
-                batch = batch[:, included_bands]
+            if included_indices is not None:
+                batch = batch[:, included_indices]
             elif excluded_band is not None:
                 batch = np.delete(batch, excluded_band - 1, axis=1)
             valid = np.isfinite(batch).all(axis=1)
@@ -192,7 +192,7 @@ def main():
             device,
             output,
             checkpoint.get("excluded_band"),
-            checkpoint.get("included_bands"),
+            checkpoint.get("included_indices", checkpoint.get("included_bands")),
         )
         mark_current(output, (args.checkpoint, data_path))
         print(f"Saved {output}")

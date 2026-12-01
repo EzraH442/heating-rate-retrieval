@@ -67,19 +67,20 @@ def gpoint_edges():
     return np.r_[np.concatenate(pieces), BAND_EDGES[-1]]
 
 
-def spectral_grid(sensitivity, input_variable, excluded_band, included_bands=None):
-    if input_variable == "gpoints":
+def spectral_grid(sensitivity, input_variable, excluded_band, included_indices=None):
+    if input_variable == "gpoints" and included_indices is None:
         return gpoint_edges(), sensitivity
-    if excluded_band is None and included_bands is None:
+    if excluded_band is None and included_indices is None:
         return BAND_EDGES, sensitivity
-    expanded = np.full((sensitivity.shape[0], 16), np.nan)
+    size = 140 if input_variable == "gpoints" else 16
+    expanded = np.full((sensitivity.shape[0], size), np.nan)
     indices = (
-        included_bands
-        if included_bands is not None
+        included_indices
+        if included_indices is not None
         else np.flatnonzero(np.arange(16) != excluded_band - 1)
     )
     expanded[:, indices] = sensitivity
-    return BAND_EDGES, expanded
+    return (gpoint_edges() if input_variable == "gpoints" else BAND_EDGES), expanded
 
 
 def load_input(data_dir, checkpoint, latitude, longitude, timestamp):
@@ -99,10 +100,12 @@ def load_input(data_dir, checkpoint, latitude, longitude, timestamp):
             latitude=latitude_index,
             longitude=longitude_index,
         ).transpose(dimension).values
-        included_bands = checkpoint.get("included_bands")
+        included_indices = checkpoint.get(
+            "included_indices", checkpoint.get("included_bands")
+        )
         excluded_band = checkpoint.get("excluded_band")
-        if included_bands is not None:
-            inputs = inputs[included_bands]
+        if included_indices is not None:
+            inputs = inputs[included_indices]
         elif excluded_band is not None:
             inputs = np.delete(inputs, excluded_band - 1)
         return (
@@ -170,7 +173,7 @@ def main():
         sensitivity,
         checkpoint.get("input_variable", "toa_flux_lw"),
         checkpoint.get("excluded_band"),
-        checkpoint.get("included_bands"),
+        checkpoint.get("included_indices", checkpoint.get("included_bands")),
     )
 
     figure, axis = plt.subplots(figsize=(12, 8), constrained_layout=True)

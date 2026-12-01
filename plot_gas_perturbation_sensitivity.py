@@ -139,10 +139,12 @@ def predict(model, checkpoint, bands, gpoints, device):
         fluxes = gpoints
     else:
         fluxes = bands
-    included_bands = checkpoint.get("included_bands")
+    included_indices = checkpoint.get(
+        "included_indices", checkpoint.get("included_bands")
+    )
     excluded_band = checkpoint.get("excluded_band")
-    if included_bands is not None:
-        fluxes = fluxes[included_bands]
+    if included_indices is not None:
+        fluxes = fluxes[included_indices]
     elif excluded_band is not None:
         fluxes = np.delete(fluxes, excluded_band - 1)
     normalized = (
