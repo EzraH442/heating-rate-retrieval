@@ -148,9 +148,7 @@ def main():
         label="ERA5 2 m temperature",
         zorder=3,
     )
-    temperature_axis.set_xlabel("Temperature (K)", color="green")
-    temperature_axis.tick_params(axis="x", colors="green")
-    temperature_axis.spines["top"].set_color("green")
+    temperature_axis.set_xlabel("Temperature (K)")
     handles, labels = axis.get_legend_handles_labels()
     temperature_handles, temperature_labels = (
         temperature_axis.get_legend_handles_labels()

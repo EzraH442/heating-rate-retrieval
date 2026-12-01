@@ -10,11 +10,13 @@ from tap import Tap
 
 class Parser(Tap):
     fnn: Path = Path("checkpoints/fnn_128x128_best.pt")
+    control_fnn: Path = Path("checkpoints/control_fnn_616x117_best.pt")
     fnn_gpoint: Path = Path("checkpoints/fnn_128x128_gpoints_best.pt")
     transformer: Path = Path("checkpoints/transformer_best.pt")
     transformer_gpoint: Path = Path("checkpoints/transformer_gpoints_best.pt")
     results_dir: Path = Path("results/zonal_metrics")
     output: Path = Path("rmse_by_level.png")
+    control_output: Path = Path("control_fnn_vs_transformer.png")
 
 
 def test_metrics_by_level(path, model):
@@ -43,6 +45,7 @@ def main():
     args = Parser().parse_args()
     checkpoints = {
         "fnn_band": args.fnn,
+        "control_fnn": args.control_fnn,
         "fnn_gpoint": args.fnn_gpoint,
         "transformer_band": args.transformer,
         "transformer_gpoint": args.transformer_gpoint,
@@ -66,6 +69,7 @@ def main():
     labels = {
         "climatology": "Climatology",
         "fnn_band": "FNN (bands)",
+        "control_fnn": "Control FNN",
         "fnn_gpoint": "FNN (g-points)",
         "transformer_band": "Transformer (bands)",
         "transformer_gpoint": "Transformer (g-points)",
@@ -86,8 +90,27 @@ def main():
         axis.legend()
     figure.savefig(args.output, dpi=200)
     plt.close(figure)
+
+    figure, axes = plt.subplots(
+        1, 2, figsize=(12, 8), sharey=True, constrained_layout=True
+    )
+    for name in ("control_fnn", "transformer_band"):
+        axes[0].plot(summary[f"{name}_rmse"], summary.level, label=labels[name])
+        axes[1].plot(summary[f"{name}_mbe"], summary.level, label=labels[name])
+    axes[0].set(xlabel="Test RMSE (°C/day)", ylabel="Pressure (hPa)")
+    axes[1].set(xlabel="Test MBE (°C/day)")
+    axes[1].axvline(0, color="0.5", linewidth=0.8)
+    axes[0].set_yscale("log")
+    axes[0].set_ylim(1000, 1)
+    for axis in axes:
+        axis.grid(alpha=0.3)
+        axis.legend()
+    args.control_output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(args.control_output, dpi=200)
+    plt.close(figure)
     print(csv_path)
     print(args.output)
+    print(args.control_output)
 
 
 if __name__ == "__main__":

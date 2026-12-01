@@ -22,6 +22,7 @@ from data_generation.rrtmg_output import (
 )
 from data_generation.rrtmg_util import column_amounts, prepare_era5_profile
 from models import model_from_checkpoint
+from plot_sensitivity import BAND_EDGES
 
 
 def load_profile(input_dir, timestamp, latitude, longitude):
@@ -138,8 +139,11 @@ def predict(model, checkpoint, bands, gpoints, device):
         fluxes = gpoints
     else:
         fluxes = bands
+    included_bands = checkpoint.get("included_bands")
     excluded_band = checkpoint.get("excluded_band")
-    if excluded_band is not None:
+    if included_bands is not None:
+        fluxes = fluxes[included_bands]
+    elif excluded_band is not None:
         fluxes = np.delete(fluxes, excluded_band - 1)
     normalized = (
         torch.as_tensor(fluxes, device=device)
@@ -158,6 +162,26 @@ def default_output(checkpoint, timestamp, latitude, longitude):
     return Path("results/gas_perturbation_sensitivity") / (
         f"{checkpoint.stem}_{timestamp}_lat{latitude:+.2f}_lon{longitude:+.2f}.png"
     )
+
+
+def perturbation_outputs(output):
+    return {
+        gas: output.with_stem(f"{output.stem}_{gas}") for gas in ("co2", "h2o")
+    }
+
+
+def spectral_flux_outputs(output):
+    return {
+        gas: output.with_stem(f"{output.stem}_{gas}_spectral_flux")
+        for gas in ("co2", "h2o")
+    }
+
+
+def spectral_flux_comparison_outputs(output):
+    return {
+        gas: output.with_stem(f"{output.stem}_{gas}_spectral_flux_comparison")
+        for gas in ("co2", "h2o")
+    }
 
 
 def main():
@@ -199,40 +223,78 @@ def main():
 
     latitude = float(profile.latitude)
     longitude = float(profile.longitude)
-    figure, axis = plt.subplots(figsize=(7, 8), constrained_layout=True)
-    co2_line = axis.plot(co2_change, levels, label="NN: 2× CO₂")[0]
-    h2o_line = axis.plot(h2o_change, levels, label="NN: +1% H₂O")[0]
-    axis.plot(
-        rrtmg_co2_change,
-        levels,
-        "--",
-        color=co2_line.get_color(),
-        label="RRTMG: 2× CO₂",
-    )
-    axis.plot(
-        rrtmg_h2o_change,
-        levels,
-        "--",
-        color=h2o_line.get_color(),
-        label="RRTMG: +1% H₂O",
-    )
-    axis.axvline(0, color="0.6", linewidth=0.8)
-    axis.set(
-        xlabel="NN heating-rate change (°C/day)",
-        ylabel="Pressure (hPa)",
-        title=f"lat={latitude:g}°, lon={longitude:g}°\n{args.time}",
-    )
-    axis.set_yscale("log")
-    axis.set_ylim(1000, 1)
-    axis.grid(alpha=0.3)
-    axis.legend()
     output = args.output or default_output(
         args.checkpoint, args.time, latitude, longitude
     )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output, dpi=200)
-    plt.close(figure)
-    print(output)
+    outputs = perturbation_outputs(output)
+    flux_outputs = spectral_flux_outputs(output)
+    comparison_outputs = spectral_flux_comparison_outputs(output)
+    for gas, nn_change, rrtmg_change, perturbed_flux, title in (
+        (
+            "co2",
+            co2_change,
+            rrtmg_co2_change,
+            doubled_co2[0],
+            "2× CO₂",
+        ),
+        (
+            "h2o",
+            h2o_change,
+            rrtmg_h2o_change,
+            increased_h2o[0],
+            "+1% H₂O",
+        ),
+    ):
+        figure, axis = plt.subplots(figsize=(7, 8), constrained_layout=True)
+        line = axis.plot(nn_change, levels, label="NN")[0]
+        axis.plot(
+            rrtmg_change,
+            levels,
+            "--",
+            color=line.get_color(),
+            label="RRTMG ground truth",
+        )
+        axis.axvline(0, color="0.6", linewidth=0.8)
+        axis.set(
+            xlabel=r"$\Delta$ Htr (°C/day)",
+            ylabel="pressure (hPa)",
+            title=f"{title}: lat={latitude:g}°, lon={longitude:g}°\n{args.time}",
+        )
+        axis.set_yscale("log")
+        axis.set_ylim(1000, 1)
+        axis.grid(alpha=0.3)
+        axis.legend()
+        outputs[gas].parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(outputs[gas], dpi=200)
+        plt.close(figure)
+        print(outputs[gas])
+
+        figure, axis = plt.subplots(figsize=(9, 5), constrained_layout=True)
+        axis.stairs(perturbed_flux - baseline[0], BAND_EDGES)
+        axis.axhline(0, color="0.6", linewidth=0.8)
+        axis.set(
+            xlabel="Wavenumber (cm⁻¹)",
+            ylabel=r"$\Delta$ R (W m⁻²)",
+            title=f"{title}: lat={latitude:g}°, lon={longitude:g}°\n{args.time}",
+        )
+        axis.grid(alpha=0.3)
+        figure.savefig(flux_outputs[gas], dpi=200)
+        plt.close(figure)
+        print(flux_outputs[gas])
+
+        figure, axis = plt.subplots(figsize=(9, 5), constrained_layout=True)
+        axis.stairs(baseline[0], BAND_EDGES, label="Original")
+        axis.stairs(perturbed_flux, BAND_EDGES, label=title)
+        axis.set(
+            xlabel="Wavenumber (cm⁻¹)",
+            ylabel=r"R (W m⁻²)",
+            title=f"{title}: lat={latitude:g}°, lon={longitude:g}°\n{args.time}",
+        )
+        axis.grid(alpha=0.3)
+        axis.legend()
+        figure.savefig(comparison_outputs[gas], dpi=200)
+        plt.close(figure)
+        print(comparison_outputs[gas])
 
 
 if __name__ == "__main__":

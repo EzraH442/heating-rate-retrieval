@@ -9,6 +9,10 @@
 #
 # Train both models without one band (example: band 5):
 # ./train_without_band.sh 5 --epochs 100 --train_year 2013 --test_year 2014
+#
+# Train without bands centered above 2000 cm-1:
+# python train.py --model fnn --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
+# python train.py --model transformer --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
 
 import os
 from pathlib import Path
@@ -24,12 +28,17 @@ from tqdm import tqdm
 
 from models import ControlFNN, FNN, TransformerModel
 
+BAND_EDGES = np.array(
+    [10, 350, 500, 630, 700, 820, 980, 1080, 1180, 1390, 1480, 1800, 2080, 2250, 2380, 2600, 3250]
+)
+
 
 class Parser(Tap):
     data_dir: Path = Path("data/preprocessed")
     model: Literal["fnn", "control_fnn", "transformer"] = "transformer"
     input_variable: Literal["toa_flux_lw", "gpoints"] = "toa_flux_lw"
     excluded_band: int | None = None
+    max_wavenumber: float | None = None
     epochs: int = 1
     batch_size: int = 1024
     learning_rate: float = 1e-3
@@ -79,17 +88,30 @@ def load_data(
     test_year: int,
     input_variable: str = "toa_flux_lw",
     excluded_band: int | None = None,
+    max_wavenumber: float | None = None,
 ):
     if train_year == test_year:
         raise ValueError("Training and testing years must differ")
-    if excluded_band is not None and input_variable != "toa_flux_lw":
-        raise ValueError("--excluded_band only applies to band fluxes")
+    if (excluded_band is not None or max_wavenumber is not None) and input_variable != "toa_flux_lw":
+        raise ValueError("Band masking only applies to band fluxes")
+    if excluded_band is not None and max_wavenumber is not None:
+        raise ValueError("Use either --excluded_band or --max_wavenumber, not both")
+
+    included_bands = None
+    if max_wavenumber is not None:
+        included_bands = np.flatnonzero(
+            (BAND_EDGES[:-1] + BAND_EDGES[1:]) / 2 <= max_wavenumber
+        )
+        if not len(included_bands):
+            raise ValueError("--max_wavenumber excludes every band")
 
     input_dimension = "gpoint" if input_variable == "gpoints" else "band"
 
     def select_inputs(dataset):
         inputs = dataset[input_variable]
-        if excluded_band is not None:
+        if included_bands is not None:
+            inputs = inputs.isel(band=included_bands)
+        elif excluded_band is not None:
             if not 1 <= excluded_band <= dataset.sizes["band"]:
                 raise ValueError(
                     f"Band {excluded_band} is outside 1-{dataset.sizes['band']}"
@@ -127,6 +149,8 @@ def load_data(
             key = input_variable
             if excluded_band is not None:
                 key += f"_without_band_{excluded_band}"
+            elif max_wavenumber is not None:
+                key += f"_max_wavenumber_{max_wavenumber:g}"
             input_path = staging_dir / f"{year}_{key}.npy"
             target_path = staging_dir / f"{year}_htr_lw.npy"
             expected_input_shape = (total_samples, input_size)
@@ -287,6 +311,7 @@ def main():
         args.test_year,
         args.input_variable,
         args.excluded_band,
+        args.max_wavenumber,
     )
     if not len(train_fluxes):
         raise ValueError("No training profiles found")
@@ -360,6 +385,11 @@ def main():
                 f"Checkpoint excluded band is {checkpoint.get('excluded_band')!r}, "
                 f"not {args.excluded_band!r}"
             )
+        if checkpoint.get("max_wavenumber") != args.max_wavenumber:
+            raise ValueError(
+                f"Checkpoint maximum wavenumber is {checkpoint.get('max_wavenumber')!r}, "
+                f"not {args.max_wavenumber!r}"
+            )
         if args.model == "fnn" and checkpoint.get("hidden_layers", [128, 128]) != args.hidden_layers:
             raise ValueError(
                 f"Checkpoint hidden layers are {checkpoint.get('hidden_layers', [128, 128])}, "
@@ -407,6 +437,15 @@ def main():
             "model_name": args.model,
             "input_variable": args.input_variable,
             "excluded_band": args.excluded_band,
+            "max_wavenumber": args.max_wavenumber,
+            "included_bands": (
+                np.flatnonzero(
+                    (BAND_EDGES[:-1] + BAND_EDGES[1:]) / 2
+                    <= args.max_wavenumber
+                ).tolist()
+                if args.max_wavenumber is not None
+                else None
+            ),
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
             "best_validation_loss": best_validation_loss,
@@ -429,6 +468,8 @@ def main():
             checkpoint_name += "_gpoints"
         if args.excluded_band is not None:
             checkpoint_name += f"_without_band_{args.excluded_band}"
+        elif args.max_wavenumber is not None:
+            checkpoint_name += f"_max_wavenumber_{args.max_wavenumber:g}"
         save_checkpoint(args.checkpoint_dir / f"{checkpoint_name}_latest.pt", state)
         if is_best:
             save_checkpoint(args.checkpoint_dir / f"{checkpoint_name}_best.pt", state)
