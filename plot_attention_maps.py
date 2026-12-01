@@ -31,7 +31,7 @@ def attention_maps(model, checkpoint, inputs, device):
 
     modules = [("cross", model.cross_attn)] + [
         (f"vertical_{index + 1}", layer.self_attn)
-        for index, layer in enumerate(model.vertical_transformer.layers)
+        for index, layer in enumerate(getattr(model.vertical_transformer, "layers", []))
     ]
     for name, module in modules:
         handles.append(module.register_forward_pre_hook(capture(name), with_kwargs=True))
@@ -74,8 +74,8 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    if checkpoint["model_name"] != "transformer":
-        raise ValueError("Attention maps require a Transformer checkpoint")
+    if checkpoint["model_name"] not in {"transformer", "cross_attention"}:
+        raise ValueError("Attention maps require an attention-model checkpoint")
     model = model_from_checkpoint(checkpoint).to(device)
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
@@ -121,6 +121,9 @@ def main():
     plt.close(figure)
 
     vertical_maps = [maps[name] for name in maps if name.startswith("vertical_")]
+    if not vertical_maps:
+        print(cross_path)
+        return
     figure, axes = plt.subplots(
         1,
         len(vertical_maps),

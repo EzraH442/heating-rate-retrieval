@@ -32,16 +32,19 @@ class TransformerModel(nn.Module):
         self.cross_attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_cross = nn.LayerNorm(d_model)
 
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=n_heads,
-            batch_first=True,
-            norm_first=True,
-            dim_feedforward=128,
-        )
-        self.vertical_transformer = nn.TransformerEncoder(
-            encoder_layer, num_layers=n_transformer_layers
-        )
+        if n_transformer_layers:
+            encoder_layer = nn.TransformerEncoderLayer(
+                d_model=d_model,
+                nhead=n_heads,
+                batch_first=True,
+                norm_first=True,
+                dim_feedforward=128,
+            )
+            self.vertical_transformer = nn.TransformerEncoder(
+                encoder_layer, num_layers=n_transformer_layers
+            )
+        else:
+            self.vertical_transformer = nn.Identity()
 
         # final output projection
         self.out_proj = nn.Linear(d_model, 1)
@@ -75,6 +78,11 @@ class TransformerModel(nn.Module):
         return predictions
 
 
+class CrossAttentionModel(TransformerModel):
+    def __init__(self, num_bands=16, d_model=64, n_heads=4, num_levels=37):
+        super().__init__(num_bands, d_model, n_heads, num_levels, n_transformer_layers=0)
+
+
 class ControlFNN(FNN):
     def __init__(self, input_dim, num_levels):
         transformer = TransformerModel(num_bands=input_dim, num_levels=num_levels)
@@ -106,6 +114,11 @@ def model_from_checkpoint(checkpoint):
         return ControlFNN(checkpoint["num_bands"], checkpoint["num_levels"])
     if checkpoint["model_name"] == "transformer":
         return TransformerModel(
+            num_bands=checkpoint["num_bands"],
+            num_levels=checkpoint["num_levels"],
+        )
+    if checkpoint["model_name"] == "cross_attention":
+        return CrossAttentionModel(
             num_bands=checkpoint["num_bands"],
             num_levels=checkpoint["num_levels"],
         )

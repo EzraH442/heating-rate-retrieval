@@ -28,7 +28,7 @@ from tap import Tap
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from models import ControlFNN, FNN, TransformerModel
+from models import CrossAttentionModel, ControlFNN, FNN, TransformerModel
 
 BAND_EDGES = np.array(
     [10, 350, 500, 630, 700, 820, 980, 1080, 1180, 1390, 1480, 1800, 2080, 2250, 2380, 2600, 3250]
@@ -56,7 +56,7 @@ def spectral_centers(input_variable):
 
 class Parser(Tap):
     data_dir: Path = Path("data/preprocessed")
-    model: Literal["fnn", "control_fnn", "transformer"] = "transformer"
+    model: Literal["fnn", "control_fnn", "transformer", "cross_attention"] = "transformer"
     input_variable: Literal["toa_flux_lw", "gpoints"] = "toa_flux_lw"
     excluded_band: int | None = None
     max_wavenumber: float | None = None
@@ -302,7 +302,11 @@ def make_model(name: str, num_bands: int, num_levels: int, hidden_layers):
         return FNN(num_bands, [*hidden_layers, num_levels])
     if name == "control_fnn":
         return ControlFNN(num_bands, num_levels)
-    return TransformerModel(num_bands=num_bands, num_levels=num_levels)
+    if name == "transformer":
+        return TransformerModel(num_bands=num_bands, num_levels=num_levels)
+    if name == "cross_attention":
+        return CrossAttentionModel(num_bands=num_bands, num_levels=num_levels)
+    raise ValueError(f"Unknown model {name!r}")
 
 
 def save_checkpoint(path: Path, state):
