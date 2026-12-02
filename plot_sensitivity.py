@@ -142,7 +142,7 @@ def default_output(checkpoint, timestamp, latitude, longitude):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Plot model heating-rate sensitivity to TOA spectral fluxes."
+        description="Plot model Htr sensitivity to TOA spectral fluxes."
     )
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--latitude", type=float, required=True)
@@ -151,6 +151,7 @@ def main():
     parser.add_argument("--data_dir", type=Path, default=Path("data/preprocessed"))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    plt.rcParams.update({"font.size": 24})
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
@@ -186,9 +187,9 @@ def main():
         norm=BoundaryNorm(SENSITIVITY_BOUNDARIES, cmap.N, extend="both"),
         shading="flat",
     )
-    axis.set(xlabel="Wavenumber (cm⁻¹)", ylabel="Pressure level (hPa)")
+    axis.set(xlabel="Wavenumber [cm⁻¹]", ylabel="Pressure level [hPa]")
     axis.set_title(
-        f"Heating-rate sensitivity at lat={latitude:g}°, lon={longitude:g}°\n"
+        f"Htr sensitivity at lat={latitude:g}°, lon={longitude:g}°\n"
         f"{args.time}"
     )
     axis.set_yscale("log")
@@ -196,7 +197,7 @@ def main():
     figure.colorbar(
         image,
         ax=axis,
-        label="∂ Htr / ∂ TOA flux",
+        label="∂Htr/∂TOA flux [K day⁻¹ m² W⁻¹]",
         ticks=SENSITIVITY_BOUNDARIES,
         extend="both",
     )

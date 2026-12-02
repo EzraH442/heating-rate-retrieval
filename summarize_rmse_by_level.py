@@ -12,7 +12,7 @@ class Parser(Tap):
     fnn: Path = Path("checkpoints/fnn_128x128_best.pt")
     control_fnn: Path = Path("checkpoints/control_fnn_616x117_best.pt")
     fnn_gpoint: Path = Path("checkpoints/fnn_128x128_gpoints_best.pt")
-    transformer: Path = Path("checkpoints/transformer_best.pt")
+    transformer: Path = Path("checkpoints/transformer_log_pressure_best.pt")
     transformer_gpoint: Path = Path("checkpoints/transformer_gpoints_best.pt")
     results_dir: Path = Path("results/zonal_metrics")
     output: Path = Path("rmse_by_level.png")
@@ -43,6 +43,7 @@ def load_summary(paths):
 
 def main():
     args = Parser().parse_args()
+    plt.rcParams.update({"font.size": 24})
     checkpoints = {
         "fnn_band": args.fnn,
         "control_fnn": args.control_fnn,
@@ -69,42 +70,72 @@ def main():
     labels = {
         "climatology": "Climatology",
         "fnn_band": "FNN (bands)",
-        "control_fnn": "Control FNN",
         "fnn_gpoint": "FNN (g-points)",
-        "transformer_band": "Transformer (bands)",
-        "transformer_gpoint": "Transformer (g-points)",
+        "transformer_band": "TR (bands)",
+        "transformer_gpoint": "TR (g-points)",
+        "control_fnn": "Control FNN",
+    }
+    colors = {
+        "climatology": "black",
+        "fnn_band": "blue",
+        "control_fnn": "green",
+        "fnn_gpoint": "darkblue",
+        "transformer_band": "#ff8c00",
+        "transformer_gpoint": "#8c2d04",
     }
     figure, axes = plt.subplots(
         1, 2, figsize=(12, 8), sharey=True, constrained_layout=True
     )
     for name, label in labels.items():
-        axes[0].plot(summary[f"{name}_rmse"], summary.level, label=label)
-        axes[1].plot(summary[f"{name}_mbe"], summary.level, label=label)
-    axes[0].set(xlabel="Test RMSE (°C/day)", ylabel="Pressure (hPa)")
-    axes[1].set(xlabel="Test MBE (°C/day)")
+        axes[0].plot(
+            summary[f"{name}_rmse"],
+            summary.level,
+            label=label,
+            color=colors[name],
+            linestyle="--" if name == "climatology" else "-",
+        )
+        axes[1].plot(
+            summary[f"{name}_mbe"],
+            summary.level,
+            label=label,
+            color=colors[name],
+            linestyle="--" if name == "climatology" else "-",
+        )
+    axes[0].set(xlabel="RMSE [K day⁻¹]", ylabel="Pressure [hPa]")
+    axes[1].set(xlabel="MBE [K day⁻¹]")
     axes[1].axvline(0, color="0.5", linewidth=0.8)
     axes[0].set_yscale("log")
     axes[0].set_ylim(1000, 1)
     for axis in axes:
         axis.grid(alpha=0.3)
-        axis.legend()
+    axes[1].legend(loc="center left", bbox_to_anchor=(1.05, 0.5))
     figure.savefig(args.output, dpi=200)
     plt.close(figure)
 
     figure, axes = plt.subplots(
         1, 2, figsize=(12, 8), sharey=True, constrained_layout=True
     )
-    for name in ("control_fnn", "transformer_band"):
-        axes[0].plot(summary[f"{name}_rmse"], summary.level, label=labels[name])
-        axes[1].plot(summary[f"{name}_mbe"], summary.level, label=labels[name])
-    axes[0].set(xlabel="Test RMSE (°C/day)", ylabel="Pressure (hPa)")
-    axes[1].set(xlabel="Test MBE (°C/day)")
+    for name in ("transformer_band", "control_fnn"):
+        axes[0].plot(
+            summary[f"{name}_rmse"],
+            summary.level,
+            label=labels[name],
+            color=colors[name],
+        )
+        axes[1].plot(
+            summary[f"{name}_mbe"],
+            summary.level,
+            label=labels[name],
+            color=colors[name],
+        )
+    axes[0].set(xlabel="RMSE [K day⁻¹]", ylabel="Pressure [hPa]")
+    axes[1].set(xlabel="MBE [K day⁻¹]")
     axes[1].axvline(0, color="0.5", linewidth=0.8)
     axes[0].set_yscale("log")
     axes[0].set_ylim(1000, 1)
     for axis in axes:
         axis.grid(alpha=0.3)
-        axis.legend()
+    axes[1].legend(loc="center left", bbox_to_anchor=(1.05, 0.5))
     args.control_output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(args.control_output, dpi=200)
     plt.close(figure)

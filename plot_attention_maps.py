@@ -58,7 +58,7 @@ def attention_maps(model, checkpoint, inputs, device):
                 need_weights=True,
                 average_attn_weights=False,
             )
-            maps[name] = weights.mean(dim=1).squeeze(0).cpu().numpy()
+            maps[name] = weights.squeeze(0).cpu().numpy()
     return maps
 
 
@@ -71,6 +71,7 @@ def main():
     parser.add_argument("--data_dir", type=Path, default=Path("data/preprocessed"))
     parser.add_argument("--output_dir", type=Path, default=Path("results/attention_maps"))
     args = parser.parse_args()
+    plt.rcParams.update({"font.size": 24})
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
@@ -98,28 +99,41 @@ def main():
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    spectral_edges, cross = spectral_grid(
-        maps["cross"],
-        checkpoint.get("input_variable", "toa_flux_lw"),
-        checkpoint.get("excluded_band"),
-        checkpoint.get("included_indices", checkpoint.get("included_bands")),
+    cross_grids = [
+        spectral_grid(
+            values,
+            checkpoint.get("input_variable", "toa_flux_lw"),
+            checkpoint.get("excluded_band"),
+            checkpoint.get("included_indices", checkpoint.get("included_bands")),
+        )
+        for values in maps["cross"]
+    ]
+    spectral_edges = cross_grids[0][0]
+    cross_maps = [grid[1] for grid in cross_grids]
+    figure, axes = plt.subplots(
+        1,
+        len(cross_maps),
+        figsize=(7 * len(cross_maps), 7),
+        sharex=True,
+        sharey=True,
+        constrained_layout=True,
+        squeeze=False,
     )
-    figure, axis = plt.subplots(figsize=(12, 8), constrained_layout=True)
-    image = axis.pcolormesh(
-        spectral_edges,
-        coordinate_edges(levels),
-        cross,
-        shading="flat",
-        cmap="viridis",
-    )
-    axis.set(
-        xlabel="Wavenumber (cm⁻¹)",
-        ylabel="Query pressure (hPa)",
-        title=f"Mean cross-attention: {latitude:g}°, {longitude:g}° — {args.time}",
-    )
-    axis.set_yscale("log")
-    axis.set_ylim(1000, 1)
-    figure.colorbar(image, ax=axis, label="Attention weight")
+    for head, (axis, values) in enumerate(zip(axes[0], cross_maps), start=1):
+        image = axis.pcolormesh(
+            spectral_edges,
+            coordinate_edges(levels),
+            values,
+            shading="flat",
+            cmap="viridis",
+        )
+        axis.set_title(f"Head {head}")
+        axis.set_xlabel("Wavenumber [cm⁻¹]")
+        axis.set_yscale("log")
+        axis.set_ylim(1000, 1)
+    axes[0, 0].set_ylabel("Query pressure [hPa]")
+    figure.colorbar(image, ax=axes[0].tolist(), label="Attention weight")
+    figure.suptitle(f"Cross-attention: {latitude:g}°, {longitude:g}° — {args.time}")
     cross_path = args.output_dir / f"{stem}_cross_attention.png"
     figure.savefig(cross_path, dpi=200)
     plt.close(figure)
@@ -128,33 +142,35 @@ def main():
     if not vertical_maps:
         print(cross_path)
         return
+    num_heads = vertical_maps[0].shape[0]
     figure, axes = plt.subplots(
-        1,
         len(vertical_maps),
-        figsize=(7 * len(vertical_maps), 7),
+        num_heads,
+        figsize=(7 * num_heads, 7 * len(vertical_maps)),
         sharex=True,
         sharey=True,
         constrained_layout=True,
         squeeze=False,
     )
     pressure_edges = coordinate_edges(levels)
-    for index, (axis, values) in enumerate(zip(axes[0], vertical_maps), start=1):
-        image = axis.pcolormesh(
-            pressure_edges,
-            pressure_edges,
-            values,
-            shading="flat",
-            cmap="viridis",
-        )
-        axis.set_title(f"Vertical layer {index}")
-        axis.set_xlabel("Key pressure (hPa)")
-        axis.set_xscale("log")
-        axis.set_yscale("log")
-        axis.set_xlim(1000, 1)
-        axis.set_ylim(1000, 1)
-    axes[0, 0].set_ylabel("Query pressure (hPa)")
-    figure.colorbar(image, ax=axes[0].tolist(), label="Attention weight")
-    figure.suptitle(f"Mean vertical self-attention: {latitude:g}°, {longitude:g}° — {args.time}")
+    for layer, values in enumerate(vertical_maps):
+        for head, (axis, head_values) in enumerate(zip(axes[layer], values)):
+            image = axis.pcolormesh(
+                pressure_edges,
+                pressure_edges,
+                head_values,
+                shading="flat",
+                cmap="viridis",
+            )
+            axis.set_title(f"Layer {layer + 1}, head {head + 1}")
+            axis.set_xlabel("Key pressure [hPa]")
+            axis.set_xscale("log")
+            axis.set_yscale("log")
+            axis.set_xlim(1000, 1)
+            axis.set_ylim(1000, 1)
+        axes[layer, 0].set_ylabel("Query pressure [hPa]")
+    figure.colorbar(image, ax=axes.ravel().tolist(), label="Attention weight")
+    figure.suptitle(f"Vertical self-attention: {latitude:g}°, {longitude:g}° — {args.time}")
     vertical_path = args.output_dir / f"{stem}_vertical_attention.png"
     figure.savefig(vertical_path, dpi=200)
     plt.close(figure)

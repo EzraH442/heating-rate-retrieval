@@ -16,6 +16,8 @@
 # python train.py --model transformer --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
 # python train.py --model fnn --input_variable gpoints --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
 # python train.py --model transformer --input_variable gpoints --max_wavenumber 2000 --epochs 100 --train_year 2013 --test_year 2014
+# Add --log_pressure_embeddings to either Transformer-family model command to use fixed log-pressure embeddings.
+# Add --weight_decay 0.01 to train with AdamW regularization.
 
 import os
 from pathlib import Path
@@ -61,9 +63,11 @@ class Parser(Tap):
     input_variable: Literal["toa_flux_lw", "gpoints"] = "toa_flux_lw"
     excluded_band: int | None = None
     max_wavenumber: float | None = None
+    log_pressure_embeddings: bool = False
     epochs: int = 1
     batch_size: int = 1024
     learning_rate: float = 1e-3
+    weight_decay: float = 0.0
     workers: int = 0
     seed: int = 0
     train_year: int = 2013
@@ -298,15 +302,32 @@ def statistics(values):
     return mean, std
 
 
-def make_model(name: str, num_bands: int, num_levels: int, hidden_layers):
+def make_model(
+    name,
+    num_bands,
+    num_levels,
+    hidden_layers,
+    levels=None,
+    log_pressure_embeddings=False,
+):
     if name == "fnn":
         return FNN(num_bands, [*hidden_layers, num_levels])
     if name == "control_fnn":
         return ControlFNN(num_bands, num_levels)
     if name == "transformer":
-        return TransformerModel(num_bands=num_bands, num_levels=num_levels)
+        return TransformerModel(
+            num_bands=num_bands,
+            num_levels=num_levels,
+            levels=levels,
+            log_pressure_embeddings=log_pressure_embeddings,
+        )
     if name == "cross_attention":
-        return CrossAttentionModel(num_bands=num_bands, num_levels=num_levels)
+        return CrossAttentionModel(
+            num_bands=num_bands,
+            num_levels=num_levels,
+            levels=levels,
+            log_pressure_embeddings=log_pressure_embeddings,
+        )
     raise ValueError(f"Unknown model {name!r}")
 
 
@@ -315,6 +336,13 @@ def save_checkpoint(path: Path, state):
     temporary = path.with_suffix(path.suffix + ".tmp")
     torch.save(state, temporary)
     temporary.replace(path)
+
+
+def make_optimizer(model, learning_rate, weight_decay):
+    if weight_decay < 0:
+        raise ValueError("--weight_decay must be non-negative")
+    optimizer = torch.optim.AdamW if weight_decay else torch.optim.Adam
+    return optimizer(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
 
 def masked_mse(predictions, targets):
@@ -330,7 +358,22 @@ def main():
         raise ValueError("--hidden_layers must contain positive integers")
     if args.excluded_band is not None and not 1 <= args.excluded_band <= 16:
         raise ValueError("--excluded_band must be between 1 and 16")
+    if args.log_pressure_embeddings and args.model not in {
+        "transformer",
+        "cross_attention",
+    }:
+        raise ValueError("--log_pressure_embeddings requires a Transformer-family model")
     torch.manual_seed(args.seed)
+    year_path = args.data_dir / f"data_{args.train_year}.nc"
+    paths = [year_path] if year_path.exists() else sorted(
+        args.data_dir.glob(f"*_{args.train_year}.nc")
+    )
+    if not paths:
+        raise FileNotFoundError(
+            f"No preprocessed data found for {args.train_year} in {args.data_dir}"
+        )
+    with xr.open_dataset(paths[0]) as dataset:
+        levels = dataset.level.values
     train_fluxes, train_htr, test_fluxes, test_htr = load_data(
         args.data_dir,
         args.train_year,
@@ -378,6 +421,8 @@ def main():
         train_fluxes.shape[1],
         train_htr.shape[1],
         args.hidden_layers,
+        levels,
+        args.log_pressure_embeddings,
     ).to(device)
     if args.model == "control_fnn":
         args.hidden_layers = model.hidden_layers
@@ -391,7 +436,7 @@ def main():
         f"{args.model}: hidden_layers={getattr(model, 'hidden_layers', None)}, "
         f"parameters={parameters['num_parameters']}"
     )
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
+    optimizer = make_optimizer(model, args.learning_rate, args.weight_decay)
     start_epoch = 0
     best_validation_loss = float("inf")
 
@@ -416,6 +461,10 @@ def main():
                 f"Checkpoint maximum wavenumber is {checkpoint.get('max_wavenumber')!r}, "
                 f"not {args.max_wavenumber!r}"
             )
+        if checkpoint.get("log_pressure_embeddings", False) != args.log_pressure_embeddings:
+            raise ValueError("Checkpoint pressure embedding type does not match arguments")
+        if checkpoint.get("weight_decay", 0.0) != args.weight_decay:
+            raise ValueError("Checkpoint weight decay does not match arguments")
         if args.model == "fnn" and checkpoint.get("hidden_layers", [128, 128]) != args.hidden_layers:
             raise ValueError(
                 f"Checkpoint hidden layers are {checkpoint.get('hidden_layers', [128, 128])}, "
@@ -480,6 +529,9 @@ def main():
             "htr_std": htr_std,
             "num_bands": train_fluxes.shape[1],
             "num_levels": train_htr.shape[1],
+            "levels": levels,
+            "log_pressure_embeddings": args.log_pressure_embeddings,
+            "weight_decay": args.weight_decay,
             "hidden_layers": (
                 args.hidden_layers
                 if args.model == "fnn"
@@ -495,6 +547,10 @@ def main():
             checkpoint_name += f"_without_band_{args.excluded_band}"
         elif args.max_wavenumber is not None:
             checkpoint_name += f"_max_wavenumber_{args.max_wavenumber:g}"
+        if args.log_pressure_embeddings:
+            checkpoint_name += "_log_pressure"
+        if args.weight_decay:
+            checkpoint_name += f"_weight_decay_{args.weight_decay:g}"
         save_checkpoint(args.checkpoint_dir / f"{checkpoint_name}_latest.pt", state)
         if is_best:
             save_checkpoint(args.checkpoint_dir / f"{checkpoint_name}_best.pt", state)

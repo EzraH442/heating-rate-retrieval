@@ -19,6 +19,7 @@ from data_generation.rrtmg_lw_input import (
 from data_generation.rrtmg_output import (
     read_rrtmg_gpoint_output,
     read_rrtmg_output,
+    read_rrtmg_spectral_output,
 )
 from data_generation.rrtmg_util import column_amounts, prepare_era5_profile
 from models import model_from_checkpoint
@@ -57,12 +58,13 @@ def load_profile(input_dir, timestamp, latitude, longitude):
             dataset.close()
 
 
-def run_rrtmg(
+def _run_rrtmg(
     profile,
     upper_profile_path,
     executable,
     co2_factor=1.0,
     h2o_factor=1.0,
+    spectral=False,
 ):
     upper_profile_path = Path(upper_profile_path)
     executable = Path(executable)
@@ -117,7 +119,12 @@ def run_rrtmg(
             text=True,
         )
         with open(directory / "OUTPUT_RRTM") as stream:
-            bands, heating_rate = read_rrtmg_output(stream, len(pave), 16)
+            if spectral:
+                bands, heating_rate, spectral_heating_rate = (
+                    read_rrtmg_spectral_output(stream, len(pave), 16)
+                )
+            else:
+                bands, heating_rate = read_rrtmg_output(stream, len(pave), 16)
         gpoint_path = directory / "OUTPUT_GPOINT"
         if gpoint_path.exists():
             with open(gpoint_path) as stream:
@@ -127,7 +134,32 @@ def run_rrtmg(
     full_heating_rate = np.full(profile.sizes["level"] + len(upper[0]), np.nan)
     first_level = profile.sizes["level"] - (len(pave) - len(upper[0]))
     full_heating_rate[first_level : first_level + len(heating_rate)] = heating_rate
-    return bands.astype(np.float32), gpoints, full_heating_rate.astype(np.float32)
+    result = bands.astype(np.float32), gpoints, full_heating_rate.astype(np.float32)
+    if not spectral:
+        return result
+    full_spectral_heating_rate = np.full((16, len(full_heating_rate)), np.nan)
+    full_spectral_heating_rate[
+        :, first_level : first_level + len(heating_rate)
+    ] = spectral_heating_rate
+    return result + (full_spectral_heating_rate.astype(np.float32),)
+
+
+def run_rrtmg(
+    profile,
+    upper_profile_path,
+    executable,
+    co2_factor=1.0,
+    h2o_factor=1.0,
+):
+    return _run_rrtmg(
+        profile, upper_profile_path, executable, co2_factor, h2o_factor
+    )
+
+
+def run_rrtmg_spectral(profile, upper_profile_path, executable):
+    return _run_rrtmg(
+        profile, upper_profile_path, executable, spectral=True
+    )
 
 
 def predict(model, checkpoint, bands, gpoints, device):
