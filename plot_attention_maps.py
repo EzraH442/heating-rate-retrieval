@@ -141,8 +141,14 @@ def main():
             vmin=0,
             vmax=vmax,
         )
-        cross_axis.set_ylabel(
-            f"Head {head + 1}", rotation=0, ha="right", va="center", labelpad=55
+        cross_axis.set_ylabel("Query pressure [hPa]")
+        cross_axis.annotate(
+            f"Head {head + 1}",
+            xy=(-0.38, 0.5),
+            xycoords="axes fraction",
+            ha="right",
+            va="center",
+            annotation_clip=False,
         )
         for layer, values in enumerate(vertical_maps):
             axis = axes[head, layer + 1]
