@@ -110,73 +110,66 @@ def main():
     ]
     spectral_edges = cross_grids[0][0]
     cross_maps = [grid[1] for grid in cross_grids]
-    figure, axes = plt.subplots(
-        1,
-        len(cross_maps),
-        figsize=(7 * len(cross_maps), 7),
-        sharex=True,
-        sharey=True,
-        constrained_layout=True,
-        squeeze=False,
-    )
-    for head, (axis, values) in enumerate(zip(axes[0], cross_maps), start=1):
-        image = axis.pcolormesh(
-            spectral_edges,
-            coordinate_edges(levels),
-            values,
-            shading="flat",
-            cmap="viridis",
-        )
-        axis.set_title(f"Head {head}")
-        axis.set_xlabel("Wavenumber [cm⁻¹]")
-        axis.set_yscale("log")
-        axis.set_ylim(1000, 1)
-    axes[0, 0].set_ylabel("Query pressure [hPa]")
-    figure.colorbar(image, ax=axes[0].tolist(), label="Attention weight")
-    figure.suptitle(f"Cross-attention: {latitude:g}°, {longitude:g}° — {args.time}")
-    cross_path = args.output_dir / f"{stem}_cross_attention.png"
-    figure.savefig(cross_path, dpi=200)
-    plt.close(figure)
-
     vertical_maps = [maps[name] for name in maps if name.startswith("vertical_")]
-    if not vertical_maps:
-        print(cross_path)
-        return
-    num_heads = vertical_maps[0].shape[0]
+    num_heads = len(cross_maps)
+    if any(values.shape[0] != num_heads for values in vertical_maps):
+        raise ValueError("Cross- and self-attention layers have different head counts")
+    vmax = max(
+        np.nanmax(values)
+        for values in [*cross_maps, *(head for layer in vertical_maps for head in layer)]
+    )
     figure, axes = plt.subplots(
-        len(vertical_maps),
         num_heads,
-        figsize=(7 * num_heads, 7 * len(vertical_maps)),
-        sharex=True,
+        1 + len(vertical_maps),
+        figsize=(6 * (1 + len(vertical_maps)), 5 * num_heads),
         sharey=True,
         constrained_layout=True,
         squeeze=False,
     )
     pressure_edges = coordinate_edges(levels)
-    for layer, values in enumerate(vertical_maps):
-        for head, (axis, head_values) in enumerate(zip(axes[layer], values)):
+    axes[0, 0].set_title("Cross-Attention")
+    for layer in range(len(vertical_maps)):
+        axes[0, layer + 1].set_title(f"Self-Attention\nLayer {layer + 1}")
+    for head in range(num_heads):
+        cross_axis = axes[head, 0]
+        image = cross_axis.pcolormesh(
+            spectral_edges,
+            pressure_edges,
+            cross_maps[head],
+            shading="flat",
+            cmap="viridis",
+            vmin=0,
+            vmax=vmax,
+        )
+        cross_axis.set_ylabel(
+            f"Head {head + 1}", rotation=0, ha="right", va="center", labelpad=55
+        )
+        for layer, values in enumerate(vertical_maps):
+            axis = axes[head, layer + 1]
             image = axis.pcolormesh(
                 pressure_edges,
                 pressure_edges,
-                head_values,
+                values[head],
                 shading="flat",
                 cmap="viridis",
+                vmin=0,
+                vmax=vmax,
             )
-            axis.set_title(f"Layer {layer + 1}, head {head + 1}")
-            axis.set_xlabel("Key pressure [hPa]")
             axis.set_xscale("log")
-            axis.set_yscale("log")
             axis.set_xlim(1000, 1)
+        for axis in axes[head]:
+            axis.set_yscale("log")
             axis.set_ylim(1000, 1)
-        axes[layer, 0].set_ylabel("Query pressure [hPa]")
+    axes[-1, 0].set_xlabel("Wavenumber [cm⁻¹]")
+    for axis in axes[-1, 1:]:
+        axis.set_xlabel("Key pressure [hPa]")
     figure.colorbar(image, ax=axes.ravel().tolist(), label="Attention weight")
-    figure.suptitle(f"Vertical self-attention: {latitude:g}°, {longitude:g}° — {args.time}")
-    vertical_path = args.output_dir / f"{stem}_vertical_attention.png"
-    figure.savefig(vertical_path, dpi=200)
+    figure.suptitle(f"lat={latitude:g}, lon={longitude:g}, time={args.time}")
+    output = args.output_dir / f"{stem}_attention_maps.png"
+    figure.savefig(output, dpi=200)
     plt.close(figure)
 
-    print(cross_path)
-    print(vertical_path)
+    print(output)
 
 
 if __name__ == "__main__":

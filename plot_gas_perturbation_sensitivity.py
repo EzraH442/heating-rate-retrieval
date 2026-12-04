@@ -156,9 +156,20 @@ def run_rrtmg(
     )
 
 
-def run_rrtmg_spectral(profile, upper_profile_path, executable):
+def run_rrtmg_spectral(
+    profile,
+    upper_profile_path,
+    executable,
+    co2_factor=1.0,
+    h2o_factor=1.0,
+):
     return _run_rrtmg(
-        profile, upper_profile_path, executable, spectral=True
+        profile,
+        upper_profile_path,
+        executable,
+        co2_factor,
+        h2o_factor,
+        spectral=True,
     )
 
 
